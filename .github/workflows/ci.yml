@@ -223,7 +223,7 @@ jobs:
       # installer abort before it can do anything useful.
       - name: clear stale nix installer state
         run: |
-          sudo find /etc -name '*.backup-before-nix' -delete 2>/dev/null || true
+          sudo find /etc/ -name '*.backup-before-nix' -delete 2>/dev/null || true
 
       # If nix is already installed and its daemon is running, the installer
       # fails with "Text file busy" trying to overwrite the binary. Stop it first.
@@ -330,6 +330,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: lifecycle-${{ matrix.nix_system }}
+
+      # Same as nix-flake: on a self-hosted runner that job has just installed
+      # Nix, and its /etc/*.backup-before-nix files make this install abort.
+      # The trailing slash matters: /etc is a symlink on macOS and BSD find
+      # does not descend into a symlinked start path.
+      - name: clear stale nix installer state
+        run: |
+          sudo find /etc/ -name '*.backup-before-nix' -delete 2>/dev/null || true
 
       # If nix is already installed and its daemon is running, the installer
       # fails with "Text file busy" trying to overwrite the binary. Stop it first.
