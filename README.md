@@ -157,6 +157,13 @@ The restore flow:
 auth secrets, and values from supported credential commands. It is an authenticated
 age/scrypt passphrase-encrypted file and is safe to commit with `stack.json`.
 
+For automation or legacy passphrases containing tabs or other control characters, pipe the
+passphrase from a password manager and add `--passphrase-stdin` to `stack capture --with-secrets`
+or `stack restore --with-secrets`. This flag rejects terminal stdin to prevent visible typing.
+For a remote restore, clone first with `--remote`, then use the flag on the separate trusted
+restore; it cannot be combined with `--remote`. Never put the passphrase itself in a command
+argument or shell history.
+
 The passphrase is never written to Git, a command line, or Synapse state. On the target machine,
 `synapse stack restore --trust --with-secrets` prompts once, decrypts the tracked snapshot, and
 writes `${XDG_CONFIG_HOME:-~/.config}/synapse/secrets.env` with mode `0600`. Synapse-managed
@@ -204,6 +211,10 @@ The confirmation flag records your assurance; Synapse cannot prove every writer 
 synapse backup capture --output /Volumes/Backup/omp.age --confirm-stopped
 synapse backup verify --input /Volumes/Backup/omp.age
 ```
+
+For automation, `backup capture`, `verify`, and `restore` accept `--passphrase-stdin` when a
+password manager supplies the passphrase through a pipe. Capture does not prompt for confirmation
+in this mode.
 
 `verify` authenticates and reads the entire archive, but is not a substitute for a test restore.
 Before erasing the original machine, test a restore on a clean machine or VM with the **same home
@@ -312,6 +323,7 @@ no managed packages remain.
 - Nix 2.24+ with flakes enabled
 - bash, zsh, or fish
 - macOS 13+, or Linux with glibc 2.31+
+- Rust 1.88+ when building Synapse from source
 
 ## Development
 

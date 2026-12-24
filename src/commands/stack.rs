@@ -64,8 +64,8 @@ pub fn capture(output: Option<&Path>) -> io::Result<()> {
     capture_inner(output, None)
 }
 
-pub fn capture_with_secrets(output: Option<&Path>) -> io::Result<()> {
-    let passphrase = secrets::prompt_new_passphrase()?;
+pub fn capture_with_secrets(output: Option<&Path>, passphrase_stdin: bool) -> io::Result<()> {
+    let passphrase = secrets::prompt_new_passphrase(passphrase_stdin)?;
     capture_inner(output, Some(&passphrase))
 }
 
@@ -107,7 +107,7 @@ pub fn restore(
     trust: bool,
     force: bool,
 ) -> io::Result<()> {
-    restore_inner(input, remote, git_root, trust, force, false)
+    restore_inner(input, remote, git_root, trust, force, false, false)
 }
 
 pub fn restore_with_secrets(
@@ -116,8 +116,17 @@ pub fn restore_with_secrets(
     git_root: &str,
     trust: bool,
     force: bool,
+    passphrase_stdin: bool,
 ) -> io::Result<()> {
-    restore_inner(input, remote, git_root, trust, force, true)
+    restore_inner(
+        input,
+        remote,
+        git_root,
+        trust,
+        force,
+        true,
+        passphrase_stdin,
+    )
 }
 
 fn restore_inner(
@@ -127,6 +136,7 @@ fn restore_inner(
     trust: bool,
     force: bool,
     restore_secrets: bool,
+    passphrase_stdin: bool,
 ) -> io::Result<()> {
     if let Some(remote) = remote {
         let already_initialized = skillshare_repository()?.is_some();
@@ -175,7 +185,7 @@ fn restore_inner(
         }
         Some(secrets::read_snapshot(
             &snapshot,
-            secrets::prompt_passphrase()?,
+            secrets::prompt_passphrase(passphrase_stdin)?,
         )?)
     } else {
         None
@@ -216,7 +226,7 @@ pub fn status(input: Option<&Path>) -> io::Result<()> {
     let mut missing = BTreeSet::new();
     for profile in &manifest.omp_profiles {
         for name in &profile.required_env {
-            if env::var_os(name).map_or(true, |value| value.is_empty()) {
+            if env::var_os(name).is_none_or(|value| value.is_empty()) {
                 missing.insert(name);
             }
         }
@@ -1434,13 +1444,13 @@ fn merge_mcp(existing: Option<&Value>, portable: &Value, force: bool) -> io::Res
         .get_mut("enabledServers")
         .and_then(Value::as_array_mut)
     {
-        list.retain(|item| item.as_str().map_or(true, |name| !disabled.contains(name)));
+        list.retain(|item| item.as_str().is_none_or(|name| !disabled.contains(name)));
     }
     if let Some(list) = merged_object
         .get_mut("disabledServers")
         .and_then(Value::as_array_mut)
     {
-        list.retain(|item| item.as_str().map_or(true, |name| !enabled.contains(name)));
+        list.retain(|item| item.as_str().is_none_or(|name| !enabled.contains(name)));
     }
     if !merged_object.contains_key("$schema") {
         if let Some(schema) = portable_object.get("$schema") {
@@ -2264,10 +2274,9 @@ fn replace_home_path(text: &str, home: &str) -> String {
     while let Some(index) = rest.find(home) {
         let before = rest[..index].chars().next_back();
         let after = rest[index + home.len()..].chars().next();
-        let boundary_before = before.map_or(true, |c| {
-            c.is_whitespace() || matches!(c, '\'' | '"' | '=' | ':' | '(' | '[')
-        });
-        let boundary_after = after.map_or(true, |c| c == '/');
+        let boundary_before = before
+            .is_none_or(|c| c.is_whitespace() || matches!(c, '\'' | '"' | '=' | ':' | '(' | '['));
+        let boundary_after = after.is_none_or(|c| c == '/');
         output.push_str(&rest[..index]);
         if boundary_before && boundary_after {
             output.push_str("${HOME}");

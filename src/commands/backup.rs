@@ -31,7 +31,12 @@ struct Manifest {
     environment: BTreeMap<String, String>,
 }
 
-pub fn capture(output: &Path, include: &[PathBuf], confirm_stopped: bool) -> io::Result<()> {
+pub fn capture(
+    output: &Path,
+    include: &[PathBuf],
+    confirm_stopped: bool,
+    passphrase_stdin: bool,
+) -> io::Result<()> {
     require_stopped(confirm_stopped)?;
     let home = home()?;
     let layout = layout_environment()?;
@@ -102,15 +107,15 @@ pub fn capture(output: &Path, include: &[PathBuf], confirm_stopped: bool) -> io:
         environment,
     };
     validate_manifest(&manifest)?;
-    let passphrase = secrets::prompt_new_passphrase()?;
+    let passphrase = secrets::prompt_new_passphrase(passphrase_stdin)?;
     capture_to(output, &manifest, passphrase)?;
     println!("Encrypted OMP backup saved to {}", output.display());
     println!("Keep the passphrase separately and run `synapse backup verify` before resetting.");
     Ok(())
 }
 
-pub fn verify(input: &Path) -> io::Result<()> {
-    let passphrase = secrets::prompt_passphrase()?;
+pub fn verify(input: &Path, passphrase_stdin: bool) -> io::Result<()> {
+    let passphrase = secrets::prompt_passphrase(passphrase_stdin)?;
     let manifest = verify_file(input, passphrase)?;
     println!("Backup verified: {}", input.display());
     println!("Original home: {}", manifest.home.display());
@@ -124,6 +129,7 @@ pub fn restore(
     force: bool,
     confirm_stopped: bool,
     restore_keychain: bool,
+    passphrase_stdin: bool,
 ) -> io::Result<()> {
     require_stopped(confirm_stopped)?;
     if !trust {
@@ -132,7 +138,7 @@ pub fn restore(
             "backup contains executable configuration; review its source and pass --trust",
         ));
     }
-    let passphrase = secrets::prompt_passphrase()?;
+    let passphrase = secrets::prompt_passphrase(passphrase_stdin)?;
     let home = home()?;
     let (saved, skipped_keychain) =
         restore_from(input, &home, passphrase, force, restore_keychain)?;
@@ -779,10 +785,10 @@ fn resolve_link_target(link: &Path) -> io::Result<PathBuf> {
 fn is_browser_singleton(path: &Path, root: &Path, target: &Path) -> bool {
     if path
         .file_name()
-        .map_or(true, |name| name != "SingletonSocket")
+        .is_none_or(|name| name != "SingletonSocket")
         || target
             .file_name()
-            .map_or(true, |name| name != "SingletonSocket")
+            .is_none_or(|name| name != "SingletonSocket")
     {
         return false;
     }
