@@ -593,6 +593,8 @@ fn capture_to(output: &Path, manifest: &Manifest, passphrase: SecretString) -> i
         .collect::<io::Result<_>>()?;
     let keychain_location = manifest.home.join("Library/Keychains");
     let keychain = keychain_location.canonicalize().ok();
+    let runtime_roots = omp_runtime_roots(manifest);
+    let mut files = Vec::new();
     for (root, resolved) in manifest.roots.iter().zip(&sources) {
         let source = manifest.home.join(root);
         if output == *resolved || (resolved.is_dir() && output.starts_with(resolved)) {
@@ -605,7 +607,9 @@ fn capture_to(output: &Path, manifest: &Manifest, passphrase: SecretString) -> i
             &sources,
             &source_paths,
             keychain.as_deref(),
-            &keychain_location,
+            &manifest.home,
+            &runtime_roots,
+            &mut files,
         )?;
     }
 
@@ -625,12 +629,32 @@ fn capture_to(output: &Path, manifest: &Manifest, passphrase: SecretString) -> i
         encrypted.write_all(&(encoded.len() as u32).to_be_bytes())?;
         encrypted.write_all(&encoded)?;
         let mut child = Command::new("tar")
-            .args(["--create", "--file=-", "--acls", "--xattrs", "-C"])
+            .args([
+                "--create",
+                "--file=-",
+                "--acls",
+                "--xattrs",
+                "--no-recursion",
+                "--null",
+                "-C",
+            ])
             .arg(&manifest.home)
-            .arg("--")
-            .args(&manifest.roots)
+            .args(["-T", "-"])
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| invalid("cannot write tar file list"))?;
+        let writer = std::thread::spawn(move || -> io::Result<()> {
+            for path in files {
+                stdin.write_all(b"./")?;
+                stdin.write_all(path.as_os_str().as_bytes())?;
+                stdin.write_all(b"\0")?;
+            }
+            Ok(())
+        });
         let mut stdout = child
             .stdout
             .take()
@@ -638,7 +662,11 @@ fn capture_to(output: &Path, manifest: &Manifest, passphrase: SecretString) -> i
         let copied = io::copy(&mut stdout, &mut encrypted);
         drop(stdout);
         let status = child.wait()?;
+        let written = writer
+            .join()
+            .map_err(|_| invalid("tar file-list writer failed"))?;
         copied?;
+        written?;
         if !status.success() {
             return Err(invalid("tar could not capture all backup files"));
         }
@@ -651,13 +679,33 @@ fn capture_to(output: &Path, manifest: &Manifest, passphrase: SecretString) -> i
     Ok(())
 }
 
+fn omp_runtime_roots(manifest: &Manifest) -> Vec<PathBuf> {
+    let mut roots = vec![manifest.home.join(&manifest.omp)];
+    for name in ["XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"] {
+        if let Some(value) = manifest.environment.get(name) {
+            let root = PathBuf::from(value).join("omp");
+            roots.push(root.canonicalize().unwrap_or(root));
+        }
+    }
+    for name in ["PI_CODING_AGENT_DIR", "SYNAPSE_OMP_DIR"] {
+        if let Some(value) = manifest.environment.get(name) {
+            let root = PathBuf::from(value);
+            roots.push(root.canonicalize().unwrap_or(root));
+        }
+    }
+    roots
+}
+
 fn check_source_tree(
     root: &Path,
     sources: &[PathBuf],
     source_paths: &[PathBuf],
     keychain: Option<&Path>,
-    keychain_location: &Path,
+    home: &Path,
+    runtime_roots: &[PathBuf],
+    files: &mut Vec<PathBuf>,
 ) -> io::Result<()> {
+    let keychain_location = home.join("Library/Keychains");
     let mut pending = vec![root.to_path_buf()];
     while let Some(path) = pending.pop() {
         let kind = fs::symlink_metadata(&path)?.file_type();
@@ -674,7 +722,7 @@ fn check_source_tree(
             if keychain.is_some_and(|keychain| {
                 target.starts_with(keychain)
                     && !path.starts_with(keychain)
-                    && !path.starts_with(keychain_location)
+                    && !path.starts_with(&keychain_location)
             }) {
                 return Err(invalid(format!(
                     "link {} depends on Keychain files that are skipped by default",
@@ -688,14 +736,35 @@ fn check_source_tree(
                     target.display()
                 )));
             }
+        } else if kind.is_socket() && is_omp_runtime_socket(&path, runtime_roots) {
+            continue;
         } else if !kind.is_file() {
             return Err(invalid(format!(
                 "cannot back up a socket or special file {}; stop applications using this data",
                 path.display()
             )));
         }
+        files.push(
+            path.strip_prefix(home)
+                .map_err(|_| invalid("backup source escaped HOME"))?
+                .to_path_buf(),
+        );
     }
     Ok(())
+}
+
+fn is_omp_runtime_socket(path: &Path, roots: &[PathBuf]) -> bool {
+    roots.iter().any(|root| {
+        let daemon = root.join("run/daemon");
+        let daemons = root.join("run/daemons");
+        (path.parent() == Some(daemon.as_path())
+            && matches!(
+                path.file_name().and_then(|name| name.to_str()),
+                Some("daemon.sock" | "touch.sock")
+            ))
+            || (path.starts_with(&daemons)
+                && path.file_name().is_some_and(|name| name == "broker.sock"))
+    })
 }
 
 fn ensure_link_chain_captured(link: &Path, sources: &[PathBuf]) -> io::Result<()> {
@@ -833,6 +902,21 @@ fn read_manifest(reader: &mut impl Read) -> io::Result<Manifest> {
     Ok(manifest)
 }
 
+fn archive_relative(path: &Path) -> io::Result<PathBuf> {
+    let mut relative = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir if relative.as_os_str().is_empty() => {}
+            Component::Normal(part) => relative.push(part),
+            _ => return Err(invalid("backup archive contains an invalid path")),
+        }
+    }
+    if !valid_relative(&relative) {
+        return Err(invalid("backup archive contains an empty path"));
+    }
+    Ok(relative)
+}
+
 fn allowed_entry(path: &Path, roots: &[PathBuf]) -> bool {
     roots.iter().any(|root| {
         if path.starts_with(root) {
@@ -861,8 +945,8 @@ fn verify_file(input: &Path, passphrase: SecretString) -> io::Result<Manifest> {
     let mut found = vec![false; manifest.roots.len()];
     for entry in archive.entries()? {
         let mut entry = entry?;
-        let path = entry.path()?.into_owned();
-        if !valid_relative(&path) || !allowed_entry(&path, &manifest.roots) {
+        let path = archive_relative(&entry.path()?)?;
+        if !allowed_entry(&path, &manifest.roots) {
             return Err(invalid("backup archive contains an unexpected path"));
         }
         if !seen.insert(path.clone()) {
@@ -894,11 +978,8 @@ fn verify_file(input: &Path, passphrase: SecretString) -> io::Result<Manifest> {
             let target = entry
                 .link_name()?
                 .ok_or_else(|| invalid("hard link has no target"))?;
-            if !valid_relative(&target)
-                || target.as_ref() == path.as_path()
-                || !seen.contains(target.as_ref())
-                || symlinks.contains(target.as_ref())
-            {
+            let target = archive_relative(&target)?;
+            if target == path || !seen.contains(&target) || symlinks.contains(&target) {
                 return Err(invalid("backup archive contains an unsafe hard link"));
             }
         }
@@ -1710,6 +1791,57 @@ mod tests {
         let error = capture_to(&backup, &manifest, passphrase()).unwrap_err();
         assert!(error.to_string().contains("skipped by default"));
         assert!(!backup.exists());
+    }
+
+    #[test]
+    fn runtime_sockets_are_omitted_without_excluding_similar_files() {
+        let directory = tempfile::Builder::new()
+            .prefix("synapse-socket-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let home = directory.path().join("home");
+        fs::create_dir(&home).unwrap();
+        let home = home.canonicalize().unwrap();
+        let daemon = home.join(".omp/run/daemon");
+        let worker = home.join(".omp/run/daemons/slot");
+        let decoy = home.join(".omp/archive/.omp/run/daemon");
+        fs::create_dir_all(&daemon).unwrap();
+        fs::create_dir_all(&worker).unwrap();
+        fs::create_dir_all(&decoy).unwrap();
+        fs::write(decoy.join("daemon.sock"), b"persistent decoy").unwrap();
+        fs::write(home.join(".omp/-C"), b"option-like name").unwrap();
+        fs::write(home.join(".omp/line\nbreak"), b"newline name").unwrap();
+        let first = std::os::unix::net::UnixListener::bind(daemon.join("daemon.sock")).unwrap();
+        let second = std::os::unix::net::UnixListener::bind(daemon.join("touch.sock")).unwrap();
+        let third = std::os::unix::net::UnixListener::bind(worker.join("broker.sock")).unwrap();
+        let manifest = Manifest {
+            version: 1,
+            home: home.clone(),
+            omp: PathBuf::from(".omp"),
+            config: PathBuf::from(".config/synapse"),
+            roots: vec![PathBuf::from(".omp")],
+            environment: BTreeMap::new(),
+        };
+        let backup = directory.path().join("runtime.age");
+        capture_to(&backup, &manifest, passphrase()).unwrap();
+        verify_file(&backup, passphrase()).unwrap();
+        drop((first, second, third));
+        fs::remove_file(daemon.join("daemon.sock")).unwrap();
+        fs::remove_file(daemon.join("touch.sock")).unwrap();
+        fs::remove_file(worker.join("broker.sock")).unwrap();
+        restore_from(&backup, &home, passphrase(), true, false).unwrap();
+        assert_eq!(
+            fs::read(decoy.join("daemon.sock")).unwrap(),
+            b"persistent decoy"
+        );
+        assert_eq!(fs::read(home.join(".omp/-C")).unwrap(), b"option-like name");
+        assert_eq!(
+            fs::read(home.join(".omp/line\nbreak")).unwrap(),
+            b"newline name"
+        );
+        assert!(!daemon.join("daemon.sock").exists());
+        assert!(!daemon.join("touch.sock").exists());
+        assert!(!worker.join("broker.sock").exists());
     }
 
     #[test]
