@@ -6,9 +6,10 @@ use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::FileTypeExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 
 use age::secrecy::SecretString;
 use serde::{Deserialize, Serialize};
@@ -29,6 +30,11 @@ struct Manifest {
     config: PathBuf,
     roots: Vec<PathBuf>,
     environment: BTreeMap<String, String>,
+}
+
+struct SourceRecord {
+    relative: PathBuf,
+    metadata: fs::Metadata,
 }
 
 pub fn capture(
@@ -613,6 +619,7 @@ fn capture_to(output: &Path, manifest: &Manifest, passphrase: SecretString) -> i
         )?;
     }
 
+    let files = Arc::new(files);
     let encoded = serde_json::to_vec(manifest).map_err(invalid)?;
     if encoded.len() > MAX_MANIFEST {
         return Err(invalid("backup manifest exceeds 1 MiB"));
@@ -647,10 +654,11 @@ fn capture_to(output: &Path, manifest: &Manifest, passphrase: SecretString) -> i
             .stdin
             .take()
             .ok_or_else(|| invalid("cannot write tar file list"))?;
+        let listed_files = Arc::clone(&files);
         let writer = std::thread::spawn(move || -> io::Result<()> {
-            for path in files {
+            for file in listed_files.iter() {
                 stdin.write_all(b"./")?;
-                stdin.write_all(path.as_os_str().as_bytes())?;
+                stdin.write_all(file.relative.as_os_str().as_bytes())?;
                 stdin.write_all(b"\0")?;
             }
             Ok(())
@@ -670,6 +678,7 @@ fn capture_to(output: &Path, manifest: &Manifest, passphrase: SecretString) -> i
         if !status.success() {
             return Err(invalid("tar could not capture all backup files"));
         }
+        verify_sources_unchanged(&manifest.home, &files)?;
         encrypted.finish().map_err(invalid)?;
     }
     temporary.as_file().sync_all()?;
@@ -703,16 +712,21 @@ fn check_source_tree(
     keychain: Option<&Path>,
     home: &Path,
     runtime_roots: &[PathBuf],
-    files: &mut Vec<PathBuf>,
+    files: &mut Vec<SourceRecord>,
 ) -> io::Result<()> {
     let keychain_location = home.join("Library/Keychains");
     let mut pending = vec![root.to_path_buf()];
     while let Some(path) = pending.pop() {
-        let kind = fs::symlink_metadata(&path)?.file_type();
+        let metadata = fs::symlink_metadata(&path)?;
+        let kind = metadata.file_type();
         if kind.is_dir() {
             for entry in fs::read_dir(&path)? {
                 pending.push(entry?.path());
             }
+        } else if kind.is_socket()
+            && (is_omp_runtime_socket(&path, runtime_roots) || is_ssh_agent_socket(&path, home))
+        {
+            continue;
         } else if kind.is_symlink() {
             let target = resolve_link_target(&path)?;
             if is_browser_singleton(&path, root, &target) {
@@ -736,21 +750,47 @@ fn check_source_tree(
                     target.display()
                 )));
             }
-        } else if kind.is_socket()
-            && (is_omp_runtime_socket(&path, runtime_roots) || is_ssh_agent_socket(&path, home))
-        {
-            continue;
         } else if !kind.is_file() {
             return Err(invalid(format!(
                 "cannot back up a socket or special file {}; stop applications using this data",
                 path.display()
             )));
         }
-        files.push(
-            path.strip_prefix(home)
+        files.push(SourceRecord {
+            relative: path
+                .strip_prefix(home)
                 .map_err(|_| invalid("backup source escaped HOME"))?
                 .to_path_buf(),
-        );
+            metadata,
+        });
+    }
+    Ok(())
+}
+
+fn verify_sources_unchanged(home: &Path, files: &[SourceRecord]) -> io::Result<()> {
+    for file in files {
+        let current = fs::symlink_metadata(home.join(&file.relative)).map_err(|_| {
+            invalid(format!(
+                "backup source changed during capture: {}",
+                file.relative.display()
+            ))
+        })?;
+        let previous = &file.metadata;
+        if current.dev() != previous.dev()
+            || current.ino() != previous.ino()
+            || current.mode() != previous.mode()
+            || current.nlink() != previous.nlink()
+            || current.size() != previous.size()
+            || current.mtime() != previous.mtime()
+            || current.mtime_nsec() != previous.mtime_nsec()
+            || current.ctime() != previous.ctime()
+            || current.ctime_nsec() != previous.ctime_nsec()
+        {
+            return Err(invalid(format!(
+                "backup source changed during capture: {}",
+                file.relative.display()
+            )));
+        }
     }
     Ok(())
 }
@@ -887,10 +927,17 @@ fn is_browser_singleton(path: &Path, root: &Path, target: &Path) -> bool {
 
 fn open_backup(input: &Path, passphrase: SecretString) -> io::Result<impl Read> {
     let decryptor = age::Decryptor::new(BufReader::new(File::open(input)?)).map_err(invalid)?;
-    let identity = age::scrypt::Identity::new(passphrase);
+    let mut identity = age::scrypt::Identity::new(passphrase);
+    // Bound untrusted archives while allowing recovery on slower hardware.
+    identity.set_max_work_factor(22);
     decryptor
         .decrypt(std::iter::once(&identity as &dyn age::Identity))
-        .map_err(|_| invalid("wrong backup passphrase or corrupt backup"))
+        .map_err(|error| match error {
+            age::DecryptError::ExcessiveWork { .. } => invalid(format!(
+                "backup requires too much decryption work for this machine: {error}"
+            )),
+            _ => invalid("wrong backup passphrase or corrupt backup"),
+        })
 }
 
 fn read_manifest(reader: &mut impl Read) -> io::Result<Manifest> {
@@ -1862,6 +1909,20 @@ mod tests {
         assert!(!daemon.join("daemon.sock").exists());
         assert!(!daemon.join("touch.sock").exists());
         assert!(!worker.join("broker.sock").exists());
+    }
+
+    #[test]
+    fn capture_detects_files_changed_during_backup() {
+        let (_directory, home, _manifest) = fixture();
+        let relative = PathBuf::from(".omp/agent/config.yml");
+        let metadata = fs::symlink_metadata(home.join(&relative)).unwrap();
+        let files = vec![SourceRecord {
+            relative: relative.clone(),
+            metadata,
+        }];
+        fs::write(home.join(&relative), b"a different configuration").unwrap();
+        let error = verify_sources_unchanged(&home, &files).unwrap_err();
+        assert!(error.to_string().contains("changed during capture"));
     }
 
     #[test]

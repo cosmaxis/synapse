@@ -207,6 +207,7 @@ Backups contain highly sensitive conversations and credentials. Store them on en
 storage, keep a strong passphrase separately, and do not commit them to Git. Stop OMP and programs
 using its files before capture: otherwise SQLite databases and their WAL files may be inconsistent.
 The confirmation flag records your assurance; Synapse cannot prove every writer is stopped.
+Capture fails if it detects source changes while archiving, but this is not a filesystem snapshot.
 
 ```bash
 synapse backup capture --output /Volumes/Backup/omp.age --confirm-stopped
