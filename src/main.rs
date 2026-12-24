@@ -64,6 +64,9 @@ enum Commands {
     /// Capture, restore, and inspect portable AI stack state
     #[command(subcommand)]
     Stack(StackCommands),
+    /// Create, verify, and restore encrypted OMP backups
+    #[command(subcommand)]
+    Backup(BackupCommands),
     /// Manage the auto-update scheduler
     #[command(subcommand)]
     AutoUpdate(AutoUpdateCommands),
@@ -110,6 +113,46 @@ enum StackCommands {
 }
 
 #[derive(Subcommand)]
+enum BackupCommands {
+    /// Back up OMP state, Skillshare, and recovery credentials
+    Capture {
+        /// Destination outside the files being backed up
+        #[arg(long, value_name = "FILE")]
+        output: PathBuf,
+        /// Additional file or directory under HOME; may be repeated
+        #[arg(long, value_name = "PATH")]
+        include: Vec<PathBuf>,
+        /// Confirm OMP and other applications using its state are stopped
+        #[arg(long)]
+        confirm_stopped: bool,
+    },
+    /// Check the entire encrypted backup without restoring it
+    Verify {
+        /// Encrypted backup file
+        #[arg(long, value_name = "FILE")]
+        input: PathBuf,
+    },
+    /// Restore an encrypted backup to its original home directory
+    Restore {
+        /// Encrypted backup file
+        #[arg(long, value_name = "FILE")]
+        input: PathBuf,
+        /// Confirm that the backup and its executable configuration are trusted
+        #[arg(long)]
+        trust: bool,
+        /// Move existing paths aside before restoring
+        #[arg(long)]
+        force: bool,
+        /// Confirm OMP and other applications using its state are stopped
+        #[arg(long)]
+        confirm_stopped: bool,
+        /// Restore macOS Keychains only while the original account is logged out
+        #[arg(long)]
+        restore_keychain: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum AutoUpdateCommands {
     /// Install and register the scheduler (launchd/systemd/cron)
     Enable,
@@ -143,6 +186,21 @@ fn main() {
         Some(Commands::Uninstall { package, all }) => {
             commands::uninstall::run(package.as_deref(), all)
         }
+        Some(Commands::Backup(sub)) => match sub {
+            BackupCommands::Capture {
+                output,
+                include,
+                confirm_stopped,
+            } => commands::backup::capture(&output, &include, confirm_stopped),
+            BackupCommands::Verify { input } => commands::backup::verify(&input),
+            BackupCommands::Restore {
+                input,
+                trust,
+                force,
+                confirm_stopped,
+                restore_keychain,
+            } => commands::backup::restore(&input, trust, force, confirm_stopped, restore_keychain),
+        },
         Some(Commands::Stack(sub)) => match sub {
             StackCommands::Capture {
                 output,

@@ -920,7 +920,7 @@ fn excluded_snapshot_entry(name: &std::ffi::OsStr) -> bool {
 
 /// Resolve the Skillshare repo path and git_root from config.yaml without
 /// consulting git — used when origin may not exist yet.
-fn skillshare_config_location() -> io::Result<Option<(PathBuf, String)>> {
+pub(super) fn skillshare_config_location() -> io::Result<Option<(PathBuf, String)>> {
     let config_path = env::var_os("SYNAPSE_SKILLSHARE_CONFIG")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
@@ -1735,7 +1735,7 @@ fn omp_command(profile: &str) -> Command {
     command
 }
 
-fn omp_root() -> io::Result<PathBuf> {
+pub(super) fn omp_root() -> io::Result<PathBuf> {
     if let Some(path) = env::var_os("SYNAPSE_OMP_DIR").map(PathBuf::from) {
         return Ok(path);
     }
@@ -2198,6 +2198,45 @@ fn collect_environment_references(
         _ => {}
     }
     Ok(())
+}
+
+pub(super) fn capture_mcp_environment(
+    root: &Path,
+    agent_override: Option<&Path>,
+) -> io::Result<BTreeMap<String, String>> {
+    let mut profiles = vec![root.join("agent")];
+    if let Some(agent) = agent_override {
+        profiles.push(agent.to_path_buf());
+    }
+    let profiles_dir = root.join("profiles");
+    if profiles_dir.is_dir() {
+        for entry in fs::read_dir(profiles_dir)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                profiles.push(entry.path().join("agent"));
+            }
+        }
+    }
+
+    let mut required = BTreeSet::new();
+    let mut values = BTreeMap::new();
+    for profile in profiles {
+        let Some(mcp) = read_json_optional(&profile.join("mcp.json"))? else {
+            continue;
+        };
+        collect_environment_references(&mcp, &mut required, Some(&mut values))?;
+        if let Some(servers) = mcp.get("mcpServers").and_then(Value::as_object) {
+            for (name, server) in servers {
+                collect_arg_environment(
+                    name,
+                    server.get("args"),
+                    &mut required,
+                    Some(&mut values),
+                )?;
+            }
+        }
+    }
+    Ok(values)
 }
 
 fn rewrite_home_paths(value: &mut Value, home: &str) {
@@ -3257,6 +3296,41 @@ mod tests {
         assert_eq!(
             portable["mcpServers"]["local"]["env"]["TOKEN"],
             "!cat ${HOME}/.config/token"
+        );
+    }
+
+    #[test]
+    fn full_backup_collects_referenced_mcp_environment() {
+        let _lock = crate::test_utils::XDG_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let directory = tempfile::tempdir().unwrap();
+        let agent = directory.path().join("agent");
+        fs::create_dir_all(&agent).unwrap();
+        fs::write(
+            agent.join("mcp.json"),
+            r#"{"mcpServers":{"service":{"command":"tool","env":{"TOKEN":"${SYNAPSE_BACKUP_TEST_TOKEN}"}}}}"#,
+        )
+        .unwrap();
+        let custom_agent = directory.path().join("custom-agent");
+        fs::create_dir_all(&custom_agent).unwrap();
+        fs::write(
+            custom_agent.join("mcp.json"),
+            r#"{"mcpServers":{"other":{"command":"tool","env":{"TOKEN":"${SYNAPSE_BACKUP_CUSTOM_TOKEN}"}}}}"#,
+        )
+        .unwrap();
+        let _default_token = EnvGuard::set_text("SYNAPSE_BACKUP_TEST_TOKEN", "credential");
+        let _custom_token = EnvGuard::set_text("SYNAPSE_BACKUP_CUSTOM_TOKEN", "custom credential");
+        let values = capture_mcp_environment(directory.path(), Some(&custom_agent)).unwrap();
+        assert_eq!(
+            values.get("SYNAPSE_BACKUP_TEST_TOKEN").map(String::as_str),
+            Some("credential")
+        );
+        assert_eq!(
+            values
+                .get("SYNAPSE_BACKUP_CUSTOM_TOKEN")
+                .map(String::as_str),
+            Some("custom credential")
         );
     }
 

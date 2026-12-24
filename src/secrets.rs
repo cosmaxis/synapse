@@ -103,8 +103,14 @@ pub fn read_snapshot(
 }
 
 pub fn write_local_environment(values: &BTreeMap<String, String>) -> io::Result<PathBuf> {
+    write_local_environment_at(&crate::state::config_dir(), values)
+}
+
+pub(crate) fn write_local_environment_at(
+    dir: &Path,
+    values: &BTreeMap<String, String>,
+) -> io::Result<PathBuf> {
     validate_values(values)?;
-    let dir = crate::state::config_dir();
     // A relative fallback (.config under the CWD) would scatter decrypted
     // secrets wherever the command happens to run — refuse it outright.
     if dir.is_relative() {

@@ -38,8 +38,8 @@ end to end against the published v1.1.0 release:
 curl -fsSL https://synapse.cosmaxis.com/install | sh
 ```
 
-The main branch targets v1.2.0; it is not a release until its matching tag and
-release workflow publish assets.
+The latest tagged release is available on GitHub; changes on `master` are not
+released until their matching tag and release workflow publish assets.
 
 ### Manual / developer install (Nix already installed)
 
@@ -86,6 +86,9 @@ yourself rather than having Synapse do it on your behalf.
 | `synapse stack capture [--with-secrets]` | Capture OMP profiles, plugins, MCP definitions, and optionally encrypted MCP values |
 | `synapse stack restore --trust [--with-secrets]` | Restore reviewed executable stack content; `--remote` bootstraps Skillshare |
 | `synapse stack status` | Validate the capture and report missing environment variables |
+| `synapse backup capture --output FILE --confirm-stopped` | Encrypt the local OMP environment into a backup file |
+| `synapse backup verify --input FILE` | Authenticate and inspect an entire backup without restoring |
+| `synapse backup restore --input FILE --trust --confirm-stopped` | Restore the backup to its original home directory |
 | `synapse version` | Version, git commit, target triple |
 
 Add `--dry-run` to `setup-shell` to see exactly what would change before anything is written.
@@ -175,6 +178,58 @@ escaping symlinks, and unlocked local dependencies fail capture.
 MCP capture currently covers OMP-native user/profile files (`agent/mcp.json`). Skillshare covers
 cross-tool skills and agents; native MCP writers for other AI clients are not implemented.
 
+## Full OMP Backup
+
+The Git-based portable stack is not a complete backup. `synapse backup` streams an encrypted
+archive to a file you choose. It includes the OMP data directory (sessions, memories, profiles,
+plugin settings and browser data), the local Skillshare source including uncommitted files, Synapse
+configuration, SSH and GitHub CLI credentials, shell configuration, and macOS Keychain files when
+present. Active XDG data, state and cache roots and a `PI_CODING_AGENT_DIR` override under HOME are
+included. Configured Skillshare skills, agents, extras and external MCP sources under HOME are
+included independently, including uncommitted changes. MCP environment references are captured
+from the current environment; missing values cause capture to fail. Additional paths under the
+same home can be added with `--include PATH`.
+Directory overrides in home and OMP profile `.env` files are rejected rather than silently leaving
+state out. Project-specific `.env` overrides are not discovered automatically; include their
+state directories explicitly or use a full-machine backup. Persistent symlinks, including linked
+parent directories and every link in a chain, must be included along with their targets. Add them
+under HOME with `--include`; known transient browser singleton sockets are exempt.
+
+Backups contain highly sensitive conversations and credentials. Store them on encrypted external
+storage, keep a strong passphrase separately, and do not commit them to Git. Stop OMP and programs
+using its files before capture: otherwise SQLite databases and their WAL files may be inconsistent.
+The confirmation flag records your assurance; Synapse cannot prove every writer is stopped.
+
+```bash
+synapse backup capture --output /Volumes/Backup/omp.age --confirm-stopped
+synapse backup verify --input /Volumes/Backup/omp.age
+```
+
+`verify` authenticates and reads the entire archive, but is not a substitute for a test restore.
+Before erasing the original machine, test a restore on a clean machine or VM with the **same home
+path**, install Synapse and its dependencies, and check sessions, memories, plugins, MCP connections,
+and credentials.
+
+```bash
+synapse backup restore --input /Volumes/Backup/omp.age --trust --force --confirm-stopped
+synapse setup-shell
+```
+
+`--force` preserves existing paths in adjacent `.synapse-before-*` directories instead of deleting
+them. Omit it to refuse any collision. Keychains are left unchanged by default and remain in the
+encrypted backup. To restore them, log out of the original account and rerun with
+`--restore-keychain`, for example from a separate administrator account using the original HOME,
+or use macOS Migration Assistant. Do not replace a live Keychain. Unlocking may require the original
+login password. Repeating restore also re-applies the OMP files and preserves existing paths aside.
+If a captured Keychain contains symlinks, or an included path contains its parent directory, the
+default skip fails closed; use macOS migration instead of replacing a live Keychain.
+
+The archive does not install external MCP executables or automatically include project directories
+and other paths referenced by configuration. Add necessary paths with `--include`; files outside
+HOME require a separate backup. Device-bound keys, OS permissions, provider sessions and services
+cannot be guaranteed portable and may require reauthorization. Use a tested full-machine backup as
+well; Synapse is not a replacement for macOS recovery.
+
 ## Auto-Update
 
 ```bash
@@ -246,10 +301,10 @@ no managed packages remain.
 | Platform | Status |
 |----------|--------|
 | macOS aarch64 (Apple Silicon) | Supported |
-| macOS x86_64 (Intel) | Supported |
-| Linux x86_64 | Supported |
+| macOS x86_64 (Intel) | Supported through v1.2.14; newer releases are ARM64 only |
+| Linux x86_64 | Supported through v1.2.14; newer releases are ARM64 only |
 | Linux aarch64 | Supported |
-| Windows WSL2 | Supported (cron fallback for auto-update) |
+| Windows WSL2 | ARM64 only (cron fallback for auto-update) |
 | Windows native | Not supported |
 
 ## Requirements
@@ -270,8 +325,8 @@ nix build .#harness       # build every managed package
 nix develop               # dev shell with the full toolchain
 ```
 
-CI runs the full test suite, clippy, shell integration, and flake builds across macOS
-(Intel + ARM) and Linux (x86_64 + ARM) on every pull request.
+CI runs tests, clippy, shell integration, and flake builds on self-hosted macOS and Linux
+ARM64 runners on every pull request.
 
 ## License
 
