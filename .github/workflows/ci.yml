@@ -26,24 +26,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # Fleet runners occasionally lose the rustc binary while rustup still
-      # reports the toolchain as installed; force a clean reinstall in that case.
-      - name: repair corrupted rustup toolchain
-        run: |
-          # rustup can report a toolchain as installed while individual
-          # binaries (rustc, cargo) are missing from its bin dir. Check the
-          # actual files rather than relying on rustup's metadata.
-          found=false
-          for d in "$HOME"/.rustup/toolchains/stable-*/bin; do
-            [ -x "$d/rustc" ] && [ -x "$d/cargo" ] && found=true && break
-          done
-          [ "$found" = true ] || rustup toolchain uninstall stable 2>/dev/null || true
+      - name: isolate Rust toolchain
+        run: bash ci/setup-rust.sh
 
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
 
       # --all-targets is required: plain `cargo clippy` skips test and bench
       # targets, which lets test-only lint breaks accumulate unnoticed.
@@ -89,23 +81,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # Fleet runners occasionally lose the rustc binary while rustup still
-      # reports the toolchain as installed; force a clean reinstall in that case.
-      - name: repair corrupted rustup toolchain
-        run: |
-          # rustup can report a toolchain as installed while individual
-          # binaries (rustc, cargo) are missing from its bin dir. Check the
-          # actual files rather than relying on rustup's metadata.
-          found=false
-          for d in "$HOME"/.rustup/toolchains/stable-*/bin; do
-            [ -x "$d/rustc" ] && [ -x "$d/cargo" ] && found=true && break
-          done
-          [ "$found" = true ] || rustup toolchain uninstall stable 2>/dev/null || true
+      - name: isolate Rust toolchain
+        run: bash ci/setup-rust.sh
 
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
         with:
+          cache-bin: false
           key: ${{ matrix.name }}
 
       - name: cargo build
@@ -150,22 +133,13 @@ jobs:
             runs_on: '{"group":"Default","labels":["self-hosted","Linux","ARM64","mac-server"]}'
     steps:
       - uses: actions/checkout@v4
-      # Fleet runners occasionally lose the rustc binary while rustup still
-      # reports the toolchain as installed; force a clean reinstall in that case.
-      - name: repair corrupted rustup toolchain
-        run: |
-          # rustup can report a toolchain as installed while individual
-          # binaries (rustc, cargo) are missing from its bin dir. Check the
-          # actual files rather than relying on rustup's metadata.
-          found=false
-          for d in "$HOME"/.rustup/toolchains/stable-*/bin; do
-            [ -x "$d/rustc" ] && [ -x "$d/cargo" ] && found=true && break
-          done
-          [ "$found" = true ] || rustup toolchain uninstall stable 2>/dev/null || true
+      - name: isolate Rust toolchain
+        run: bash ci/setup-rust.sh
 
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
+          cache-bin: false
           key: shell-${{ matrix.name }}
 
       - name: build
@@ -313,22 +287,13 @@ jobs:
             runs_on: '{"group":"Default","labels":["self-hosted","Linux","ARM64","mac-server"]}'
     steps:
       - uses: actions/checkout@v4
-      # Fleet runners occasionally lose the rustc binary while rustup still
-      # reports the toolchain as installed; force a clean reinstall in that case.
-      - name: repair corrupted rustup toolchain
-        run: |
-          # rustup can report a toolchain as installed while individual
-          # binaries (rustc, cargo) are missing from its bin dir. Check the
-          # actual files rather than relying on rustup's metadata.
-          found=false
-          for d in "$HOME"/.rustup/toolchains/stable-*/bin; do
-            [ -x "$d/rustc" ] && [ -x "$d/cargo" ] && found=true && break
-          done
-          [ "$found" = true ] || rustup toolchain uninstall stable 2>/dev/null || true
+      - name: isolate Rust toolchain
+        run: bash ci/setup-rust.sh
 
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
+          cache-bin: false
           key: lifecycle-${{ matrix.nix_system }}
 
       # Same as nix-flake: on a self-hosted runner that job has just installed
@@ -438,24 +403,15 @@ jobs:
         - mac-server
     steps:
       - uses: actions/checkout@v4
-      # Fleet runners occasionally lose the rustc binary while rustup still
-      # reports the toolchain as installed; force a clean reinstall in that case.
-      - name: repair corrupted rustup toolchain
-        run: |
-          # rustup can report a toolchain as installed while individual
-          # binaries (rustc, cargo) are missing from its bin dir. Check the
-          # actual files rather than relying on rustup's metadata.
-          found=false
-          for d in "$HOME"/.rustup/toolchains/stable-*/bin; do
-            [ -x "$d/rustc" ] && [ -x "$d/cargo" ] && found=true && break
-          done
-          [ "$found" = true ] || rustup toolchain uninstall stable 2>/dev/null || true
+      - name: isolate Rust toolchain
+        run: bash ci/setup-rust.sh
 
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: llvm-tools-preview
       - uses: Swatinem/rust-cache@v2
         with:
+          cache-bin: false
           key: coverage
 
       - name: install cargo-llvm-cov
