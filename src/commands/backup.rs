@@ -736,7 +736,9 @@ fn check_source_tree(
                     target.display()
                 )));
             }
-        } else if kind.is_socket() && is_omp_runtime_socket(&path, runtime_roots) {
+        } else if kind.is_socket()
+            && (is_omp_runtime_socket(&path, runtime_roots) || is_ssh_agent_socket(&path, home))
+        {
             continue;
         } else if !kind.is_file() {
             return Err(invalid(format!(
@@ -765,6 +767,14 @@ fn is_omp_runtime_socket(path: &Path, roots: &[PathBuf]) -> bool {
             || (path.starts_with(&daemons)
                 && path.file_name().is_some_and(|name| name == "broker.sock"))
     })
+}
+
+fn is_ssh_agent_socket(path: &Path, home: &Path) -> bool {
+    path.parent() == Some(home.join(".ssh/agent").as_path())
+        && path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("s."))
 }
 
 fn ensure_link_chain_captured(link: &Path, sources: &[PathBuf]) -> io::Result<()> {
@@ -1805,27 +1815,32 @@ mod tests {
         let daemon = home.join(".omp/run/daemon");
         let worker = home.join(".omp/run/daemons/slot");
         let decoy = home.join(".omp/archive/.omp/run/daemon");
+        let ssh_agent = home.join(".ssh/agent");
         fs::create_dir_all(&daemon).unwrap();
         fs::create_dir_all(&worker).unwrap();
         fs::create_dir_all(&decoy).unwrap();
+        fs::create_dir_all(&ssh_agent).unwrap();
+        fs::write(ssh_agent.join("s.keep"), b"persistent SSH file").unwrap();
         fs::write(decoy.join("daemon.sock"), b"persistent decoy").unwrap();
         fs::write(home.join(".omp/-C"), b"option-like name").unwrap();
         fs::write(home.join(".omp/line\nbreak"), b"newline name").unwrap();
         let first = std::os::unix::net::UnixListener::bind(daemon.join("daemon.sock")).unwrap();
         let second = std::os::unix::net::UnixListener::bind(daemon.join("touch.sock")).unwrap();
         let third = std::os::unix::net::UnixListener::bind(worker.join("broker.sock")).unwrap();
+        let fourth = std::os::unix::net::UnixListener::bind(ssh_agent.join("s.test")).unwrap();
         let manifest = Manifest {
             version: 1,
             home: home.clone(),
             omp: PathBuf::from(".omp"),
             config: PathBuf::from(".config/synapse"),
-            roots: vec![PathBuf::from(".omp")],
+            roots: vec![PathBuf::from(".omp"), PathBuf::from(".ssh")],
             environment: BTreeMap::new(),
         };
         let backup = directory.path().join("runtime.age");
         capture_to(&backup, &manifest, passphrase()).unwrap();
         verify_file(&backup, passphrase()).unwrap();
-        drop((first, second, third));
+        drop((first, second, third, fourth));
+        fs::remove_file(ssh_agent.join("s.test")).unwrap();
         fs::remove_file(daemon.join("daemon.sock")).unwrap();
         fs::remove_file(daemon.join("touch.sock")).unwrap();
         fs::remove_file(worker.join("broker.sock")).unwrap();
@@ -1839,6 +1854,11 @@ mod tests {
             fs::read(home.join(".omp/line\nbreak")).unwrap(),
             b"newline name"
         );
+        assert_eq!(
+            fs::read(ssh_agent.join("s.keep")).unwrap(),
+            b"persistent SSH file"
+        );
+        assert!(!ssh_agent.join("s.test").exists());
         assert!(!daemon.join("daemon.sock").exists());
         assert!(!daemon.join("touch.sock").exists());
         assert!(!worker.join("broker.sock").exists());

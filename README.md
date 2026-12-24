@@ -200,8 +200,8 @@ Directory overrides in home and OMP profile `.env` files are rejected rather tha
 state out. Project-specific `.env` overrides are not discovered automatically; include their
 state directories explicitly or use a full-machine backup. Persistent symlinks, including linked
 parent directories and every link in a chain, must be included along with their targets. Add them
-under HOME with `--include`. Known transient browser singleton links and OMP runtime sockets are
-omitted; they are recreated by running applications.
+under HOME with `--include`. Known transient browser singleton links, OMP runtime sockets and
+SSH-agent sockets are omitted; they are recreated by running applications.
 
 Backups contain highly sensitive conversations and credentials. Store them on encrypted external
 storage, keep a strong passphrase separately, and do not commit them to Git. Stop OMP and programs
