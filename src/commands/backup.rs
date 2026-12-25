@@ -20,6 +20,7 @@ use super::stack;
 
 const MAGIC: &[u8] = b"synapse-omp-backup-v1\n";
 const MAX_MANIFEST: usize = 1024 * 1024;
+const MAX_SCRYPT_WORK_FACTOR: u8 = 22;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -627,11 +628,13 @@ fn capture_to(output: &Path, manifest: &Manifest, passphrase: SecretString) -> i
     let mut temporary = tempfile::Builder::new()
         .prefix(".synapse-backup-")
         .tempfile_in(&parent)?;
+    let header = temporary.reopen()?;
     let encryptor = age::Encryptor::with_user_passphrase(passphrase);
     {
         let mut encrypted = encryptor
             .wrap_output(temporary.as_file_mut())
             .map_err(invalid)?;
+        ensure_recoverable_work_factor(BufReader::new(header))?;
         encrypted.write_all(MAGIC)?;
         encrypted.write_all(&(encoded.len() as u32).to_be_bytes())?;
         encrypted.write_all(&encoded)?;
@@ -686,6 +689,24 @@ fn capture_to(output: &Path, manifest: &Manifest, passphrase: SecretString) -> i
         .persist_noclobber(&output)
         .map_err(|error| error.error)?;
     Ok(())
+}
+
+fn ensure_recoverable_work_factor(header: impl Read) -> io::Result<()> {
+    let decryptor = age::Decryptor::new(header).map_err(invalid)?;
+    let mut probe = age::scrypt::Identity::new(SecretString::from(String::new()));
+    // A zero limit reports the header's work factor without deriving its key.
+    probe.set_max_work_factor(0);
+    match decryptor.decrypt(std::iter::once(&probe as &dyn age::Identity)) {
+        Err(age::DecryptError::ExcessiveWork { required, .. })
+            if required <= MAX_SCRYPT_WORK_FACTOR =>
+        {
+            Ok(())
+        }
+        Err(age::DecryptError::ExcessiveWork { required, .. }) => Err(invalid(format!(
+            "backup work factor {required} exceeds the supported recovery limit {MAX_SCRYPT_WORK_FACTOR}"
+        ))),
+        _ => Err(invalid("could not determine backup work factor")),
+    }
 }
 
 fn omp_runtime_roots(manifest: &Manifest) -> Vec<PathBuf> {
@@ -929,7 +950,7 @@ fn open_backup(input: &Path, passphrase: SecretString) -> io::Result<impl Read> 
     let decryptor = age::Decryptor::new(BufReader::new(File::open(input)?)).map_err(invalid)?;
     let mut identity = age::scrypt::Identity::new(passphrase);
     // Bound untrusted archives while allowing recovery on slower hardware.
-    identity.set_max_work_factor(22);
+    identity.set_max_work_factor(MAX_SCRYPT_WORK_FACTOR);
     decryptor
         .decrypt(std::iter::once(&identity as &dyn age::Identity))
         .map_err(|error| match error {
@@ -1384,6 +1405,28 @@ mod tests {
             )]),
         };
         (directory, home, manifest)
+    }
+
+    #[test]
+    fn capture_rejects_work_factors_above_recovery_limit() {
+        fn header(work_factor: u8) -> Vec<u8> {
+            let mut bytes = format!(
+                "age-encryption.org/v1\n-> scrypt AAAAAAAAAAAAAAAAAAAAAA {work_factor}\n\
+                 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n\
+                 --- AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n"
+            )
+            .into_bytes();
+            bytes.extend_from_slice(&[0; 16]);
+            bytes
+        }
+
+        ensure_recoverable_work_factor(&header(MAX_SCRYPT_WORK_FACTOR)[..]).unwrap();
+        let error =
+            ensure_recoverable_work_factor(&header(MAX_SCRYPT_WORK_FACTOR + 1)[..]).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("exceeds the supported recovery limit"));
+        assert!(ensure_recoverable_work_factor(&b"not an age backup"[..]).is_err());
     }
 
     #[test]
