@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::env;
 use std::ffi::CString;
 use std::fs::{self, File};
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, BufReader, Read, Seek, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
@@ -20,6 +20,7 @@ use super::stack;
 
 const MAGIC: &[u8] = b"synapse-omp-backup-v1\n";
 const MAX_MANIFEST: usize = 1024 * 1024;
+const DEFAULT_SCRYPT_WORK_FACTOR: u8 = 18;
 const MAX_SCRYPT_WORK_FACTOR: u8 = 22;
 
 #[derive(Serialize, Deserialize)]
@@ -121,9 +122,9 @@ pub fn capture(
     Ok(())
 }
 
-pub fn verify(input: &Path, passphrase_stdin: bool) -> io::Result<()> {
+pub fn verify(input: &Path, passphrase_stdin: bool, allow_high_memory: bool) -> io::Result<()> {
     let passphrase = secrets::prompt_passphrase(passphrase_stdin)?;
-    let manifest = verify_file(input, passphrase)?;
+    let manifest = verify_file(input, passphrase, allow_high_memory)?;
     println!("Backup verified: {}", input.display());
     println!("Original home: {}", manifest.home.display());
     println!("Captured paths: {}", manifest.roots.len());
@@ -137,6 +138,7 @@ pub fn restore(
     confirm_stopped: bool,
     restore_keychain: bool,
     passphrase_stdin: bool,
+    allow_high_memory: bool,
 ) -> io::Result<()> {
     require_stopped(confirm_stopped)?;
     if !trust {
@@ -147,8 +149,14 @@ pub fn restore(
     }
     let passphrase = secrets::prompt_passphrase(passphrase_stdin)?;
     let home = home()?;
-    let (saved, skipped_keychain) =
-        restore_from(input, &home, passphrase, force, restore_keychain)?;
+    let (saved, skipped_keychain) = restore_from(
+        input,
+        &home,
+        passphrase,
+        force,
+        restore_keychain,
+        allow_high_memory,
+    )?;
     for path in saved {
         println!("Previous files retained at {}", path.display());
     }
@@ -634,7 +642,7 @@ fn capture_to(output: &Path, manifest: &Manifest, passphrase: SecretString) -> i
         let mut encrypted = encryptor
             .wrap_output(temporary.as_file_mut())
             .map_err(invalid)?;
-        ensure_recoverable_work_factor(BufReader::new(header))?;
+        ensure_recoverable_work_factor(BufReader::new(header), MAX_SCRYPT_WORK_FACTOR)?;
         encrypted.write_all(MAGIC)?;
         encrypted.write_all(&(encoded.len() as u32).to_be_bytes())?;
         encrypted.write_all(&encoded)?;
@@ -691,16 +699,19 @@ fn capture_to(output: &Path, manifest: &Manifest, passphrase: SecretString) -> i
     Ok(())
 }
 
-fn ensure_recoverable_work_factor(header: impl Read) -> io::Result<()> {
+fn ensure_recoverable_work_factor(header: impl Read, limit: u8) -> io::Result<()> {
     let decryptor = age::Decryptor::new(header).map_err(invalid)?;
     let mut probe = age::scrypt::Identity::new(SecretString::from(String::new()));
     // A zero limit reports the header's work factor without deriving its key.
     probe.set_max_work_factor(0);
     match decryptor.decrypt(std::iter::once(&probe as &dyn age::Identity)) {
+        Err(age::DecryptError::ExcessiveWork { required, .. }) if required <= limit => Ok(()),
         Err(age::DecryptError::ExcessiveWork { required, .. })
             if required <= MAX_SCRYPT_WORK_FACTOR =>
         {
-            Ok(())
+            Err(invalid(
+                "backup requires more than the default memory budget; use --allow-high-memory only if at least 4 GiB is available",
+            ))
         }
         Err(age::DecryptError::ExcessiveWork { required, .. }) => Err(invalid(format!(
             "backup work factor {required} exceeds the supported recovery limit {MAX_SCRYPT_WORK_FACTOR}"
@@ -946,11 +957,22 @@ fn is_browser_singleton(path: &Path, root: &Path, target: &Path) -> bool {
     }
 }
 
-fn open_backup(input: &Path, passphrase: SecretString) -> io::Result<impl Read> {
-    let decryptor = age::Decryptor::new(BufReader::new(File::open(input)?)).map_err(invalid)?;
+fn open_backup(
+    input: &Path,
+    passphrase: SecretString,
+    allow_high_memory: bool,
+) -> io::Result<impl Read> {
+    let limit = if allow_high_memory {
+        MAX_SCRYPT_WORK_FACTOR
+    } else {
+        DEFAULT_SCRYPT_WORK_FACTOR
+    };
+    let mut input = BufReader::new(File::open(input)?);
+    ensure_recoverable_work_factor(&mut input, limit)?;
+    input.rewind()?;
+    let decryptor = age::Decryptor::new(input).map_err(invalid)?;
     let mut identity = age::scrypt::Identity::new(passphrase);
-    // Bound untrusted archives while allowing recovery on slower hardware.
-    identity.set_max_work_factor(MAX_SCRYPT_WORK_FACTOR);
+    identity.set_max_work_factor(limit);
     decryptor
         .decrypt(std::iter::once(&identity as &dyn age::Identity))
         .map_err(|error| match error {
@@ -1013,8 +1035,12 @@ fn allowed_entry(path: &Path, roots: &[PathBuf]) -> bool {
     })
 }
 
-fn verify_file(input: &Path, passphrase: SecretString) -> io::Result<Manifest> {
-    let mut reader = open_backup(input, passphrase)?;
+fn verify_file(
+    input: &Path,
+    passphrase: SecretString,
+    allow_high_memory: bool,
+) -> io::Result<Manifest> {
+    let mut reader = open_backup(input, passphrase, allow_high_memory)?;
     let manifest = read_manifest(&mut reader)?;
     let mut archive = tar::Archive::new(reader);
     let mut seen = HashSet::new();
@@ -1077,8 +1103,13 @@ fn verify_file(input: &Path, passphrase: SecretString) -> io::Result<Manifest> {
     Ok(manifest)
 }
 
-fn extract_to(input: &Path, passphrase: SecretString, stage: &Path) -> io::Result<()> {
-    let mut reader = open_backup(input, passphrase)?;
+fn extract_to(
+    input: &Path,
+    passphrase: SecretString,
+    stage: &Path,
+    allow_high_memory: bool,
+) -> io::Result<()> {
+    let mut reader = open_backup(input, passphrase, allow_high_memory)?;
     read_manifest(&mut reader)?;
     let mut child = Command::new("tar")
         .args([
@@ -1164,8 +1195,9 @@ fn restore_from(
     passphrase: SecretString,
     force: bool,
     restore_keychain: bool,
+    allow_high_memory: bool,
 ) -> io::Result<(Vec<PathBuf>, bool)> {
-    let manifest = verify_file(input, passphrase.clone())?;
+    let manifest = verify_file(input, passphrase.clone(), allow_high_memory)?;
     let keychain = Path::new("Library/Keychains");
     if !restore_keychain
         && manifest
@@ -1212,7 +1244,7 @@ fn restore_from(
     let stage = tempfile::Builder::new()
         .prefix(".synapse-restore-")
         .tempdir_in(home)?;
-    extract_to(input, passphrase, stage.path())?;
+    extract_to(input, passphrase, stage.path(), allow_high_memory)?;
     if skipped_keychain {
         reject_skipped_keychain_symlinks(stage.path(), &manifest.roots)?;
     }
@@ -1420,13 +1452,65 @@ mod tests {
             bytes
         }
 
-        ensure_recoverable_work_factor(&header(MAX_SCRYPT_WORK_FACTOR)[..]).unwrap();
-        let error =
-            ensure_recoverable_work_factor(&header(MAX_SCRYPT_WORK_FACTOR + 1)[..]).unwrap_err();
+        ensure_recoverable_work_factor(
+            &header(DEFAULT_SCRYPT_WORK_FACTOR)[..],
+            DEFAULT_SCRYPT_WORK_FACTOR,
+        )
+        .unwrap();
+        let default_error = ensure_recoverable_work_factor(
+            &header(DEFAULT_SCRYPT_WORK_FACTOR + 1)[..],
+            DEFAULT_SCRYPT_WORK_FACTOR,
+        )
+        .unwrap_err();
+        assert!(default_error.to_string().contains("--allow-high-memory"));
+        ensure_recoverable_work_factor(&header(MAX_SCRYPT_WORK_FACTOR)[..], MAX_SCRYPT_WORK_FACTOR)
+            .unwrap();
+        let error = ensure_recoverable_work_factor(
+            &header(MAX_SCRYPT_WORK_FACTOR + 1)[..],
+            MAX_SCRYPT_WORK_FACTOR,
+        )
+        .unwrap_err();
         assert!(error
             .to_string()
             .contains("exceeds the supported recovery limit"));
-        assert!(ensure_recoverable_work_factor(&b"not an age backup"[..]).is_err());
+        assert!(ensure_recoverable_work_factor(
+            &b"not an age backup"[..],
+            DEFAULT_SCRYPT_WORK_FACTOR
+        )
+        .is_err());
+        let directory = tempfile::tempdir().unwrap();
+        let backup = directory.path().join("high-memory.age");
+        fs::write(&backup, header(DEFAULT_SCRYPT_WORK_FACTOR + 1)).unwrap();
+        let error = match open_backup(&backup, passphrase(), false) {
+            Ok(_) => panic!("high-memory backup accepted without opt-in"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("--allow-high-memory"));
+    }
+
+    #[test]
+    fn backup_decrypts_with_default_and_high_memory_limits() {
+        let directory = tempfile::tempdir().unwrap();
+        let backup = directory.path().join("low-memory.age");
+        let mut recipient = age::scrypt::Recipient::new(passphrase());
+        recipient.set_work_factor(10);
+        let encryptor =
+            age::Encryptor::with_recipients(std::iter::once(&recipient as &dyn age::Recipient))
+                .unwrap();
+        let mut encrypted = encryptor
+            .wrap_output(File::create(&backup).unwrap())
+            .unwrap();
+        encrypted.write_all(b"recoverable").unwrap();
+        encrypted.finish().unwrap();
+
+        for allow_high_memory in [false, true] {
+            let mut plaintext = String::new();
+            open_backup(&backup, passphrase(), allow_high_memory)
+                .unwrap()
+                .read_to_string(&mut plaintext)
+                .unwrap();
+            assert_eq!(plaintext, "recoverable");
+        }
     }
 
     #[test]
@@ -1444,15 +1528,15 @@ mod tests {
                 .windows(secret.len())
                 .any(|bytes| bytes == secret));
         }
-        verify_file(&backup, passphrase()).unwrap();
-        assert!(restore_from(&backup, &home, passphrase(), false, false).is_err());
+        verify_file(&backup, passphrase(), true).unwrap();
+        assert!(restore_from(&backup, &home, passphrase(), false, false, true).is_err());
         assert_eq!(
             fs::read(home.join(".omp/agent/sessions/session.jsonl")).unwrap(),
             b"private conversation"
         );
         fs::write(home.join(".omp/agent/config.yml"), b"changed after backup").unwrap();
         let (saved, skipped_keychain) =
-            restore_from(&backup, &home, passphrase(), true, false).unwrap();
+            restore_from(&backup, &home, passphrase(), true, false, true).unwrap();
         assert!(!skipped_keychain);
         assert_eq!(
             fs::read(home.join(".omp/agent/config.yml")).unwrap(),
@@ -1498,7 +1582,7 @@ mod tests {
         fs::write(&keychain, b"current keychain").unwrap();
         fs::write(home.join(".omp/agent/config.yml"), b"changed").unwrap();
 
-        let (_, skipped) = restore_from(&backup, &home, passphrase(), true, false).unwrap();
+        let (_, skipped) = restore_from(&backup, &home, passphrase(), true, false, true).unwrap();
         assert!(skipped);
         assert_eq!(fs::read(&keychain).unwrap(), b"current keychain");
         assert_eq!(
@@ -1506,7 +1590,7 @@ mod tests {
             b"model: chosen-model"
         );
 
-        let (_, skipped) = restore_from(&backup, &home, passphrase(), true, true).unwrap();
+        let (_, skipped) = restore_from(&backup, &home, passphrase(), true, true, true).unwrap();
         assert!(!skipped);
         assert_eq!(fs::read(&keychain).unwrap(), b"archived keychain");
 
@@ -1517,7 +1601,7 @@ mod tests {
         let parent_backup = directory.path().join("library.age");
         capture_to(&parent_backup, &manifest, passphrase()).unwrap();
         fs::write(&keychain, b"current keychain").unwrap();
-        assert!(restore_from(&parent_backup, &home, passphrase(), true, false).is_err());
+        assert!(restore_from(&parent_backup, &home, passphrase(), true, false, true).is_err());
         assert_eq!(fs::read(&keychain).unwrap(), b"current keychain");
     }
 
@@ -1534,7 +1618,7 @@ mod tests {
         let backup = directory.path().join("linked-keychain.age");
         capture_to(&backup, &manifest, passphrase()).unwrap();
         fs::write(target.join("login"), b"live keychain").unwrap();
-        assert!(restore_from(&backup, &home, passphrase(), true, false).is_err());
+        assert!(restore_from(&backup, &home, passphrase(), true, false, true).is_err());
         assert_eq!(fs::read(target.join("login")).unwrap(), b"live keychain");
     }
 
@@ -1577,7 +1661,7 @@ mod tests {
         fs::write(agents.join("state"), b"changed").unwrap();
         fs::write(extra.join("state"), b"changed").unwrap();
         fs::write(&mcp, b"changed").unwrap();
-        restore_from(&backup, &home, passphrase(), true, false).unwrap();
+        restore_from(&backup, &home, passphrase(), true, false, true).unwrap();
         assert_eq!(fs::read(skills.join("state")).unwrap(), b"skills");
         assert_eq!(fs::read(agents.join("state")).unwrap(), b"custom-agents");
         assert_eq!(fs::read(extra.join("state")).unwrap(), b"individual-extra");
@@ -1618,7 +1702,7 @@ mod tests {
         let backup = directory.path().join("linked-source.age");
         capture_to(&backup, &manifest, passphrase()).unwrap();
         fs::write(shared.join("skills/state"), b"changed").unwrap();
-        restore_from(&backup, &home, passphrase(), true, false).unwrap();
+        restore_from(&backup, &home, passphrase(), true, false, true).unwrap();
         assert_eq!(
             fs::read(link.join("skills/state")).unwrap(),
             b"linked skill"
@@ -1643,7 +1727,7 @@ mod tests {
         add_source(&home, &second, true, &mut manifest.roots).unwrap();
         capture_to(&backup, &manifest, passphrase()).unwrap();
         fs::write(shared.join("state"), b"changed").unwrap();
-        restore_from(&backup, &home, passphrase(), true, false).unwrap();
+        restore_from(&backup, &home, passphrase(), true, false, true).unwrap();
         assert_eq!(fs::read(first.join("state")).unwrap(), b"linked state");
     }
 
@@ -1719,7 +1803,7 @@ mod tests {
         fs::write(cache.join("omp/models"), b"changed").unwrap();
         fs::write(agent.join("mcp.json"), b"changed").unwrap();
 
-        restore_from(&backup, &home, passphrase(), true, false).unwrap();
+        restore_from(&backup, &home, passphrase(), true, false, true).unwrap();
         assert_eq!(
             fs::read(data.join("omp/session.db-wal")).unwrap(),
             b"data WAL"
@@ -1765,12 +1849,13 @@ mod tests {
             &home,
             SecretString::from("wrong".to_string()),
             true,
-            false
+            false,
+            true
         )
         .is_err());
         let bytes = fs::read(&backup).unwrap();
         fs::write(&backup, &bytes[..bytes.len() - 10]).unwrap();
-        assert!(restore_from(&backup, &home, passphrase(), true, false).is_err());
+        assert!(restore_from(&backup, &home, passphrase(), true, false, true).is_err());
         assert_eq!(
             fs::read(home.join(".omp/agent/config.yml")).unwrap(),
             b"model: chosen-model"
@@ -1802,7 +1887,7 @@ mod tests {
         tar.append_data(&mut file, ".omp/link/escape", &b"evil"[..])
             .unwrap();
         tar.into_inner().unwrap().finish().unwrap();
-        let error = restore_from(&backup, &home, passphrase(), true, false).unwrap_err();
+        let error = restore_from(&backup, &home, passphrase(), true, false, true).unwrap_err();
         assert!(error.to_string().contains("symlink"));
         assert_eq!(
             fs::read(home.join(".omp/agent/config.yml")).unwrap(),
@@ -1826,7 +1911,7 @@ mod tests {
         add_source(&home, &target, true, &mut manifest.roots).unwrap();
         capture_to(&backup, &manifest, passphrase()).unwrap();
         fs::write(target.join("config.yml"), b"changed").unwrap();
-        restore_from(&backup, &home, passphrase(), true, false).unwrap();
+        restore_from(&backup, &home, passphrase(), true, false, true).unwrap();
         assert_eq!(
             fs::read(agent.join("config.yml")).unwrap(),
             b"model: chosen-model"
@@ -1864,7 +1949,7 @@ mod tests {
         fs::remove_file(&target).unwrap();
         let socket = std::os::unix::net::UnixListener::bind(&target).unwrap();
         capture_to(&backup, &manifest, passphrase()).unwrap();
-        verify_file(&backup, passphrase()).unwrap();
+        verify_file(&backup, passphrase(), true).unwrap();
         drop(socket);
         fs::remove_file(&target).unwrap();
         let stale_backup = directory.path().join("stale-singleton.age");
@@ -1928,13 +2013,13 @@ mod tests {
         };
         let backup = directory.path().join("runtime.age");
         capture_to(&backup, &manifest, passphrase()).unwrap();
-        verify_file(&backup, passphrase()).unwrap();
+        verify_file(&backup, passphrase(), true).unwrap();
         drop((first, second, third, fourth));
         fs::remove_file(ssh_agent.join("s.test")).unwrap();
         fs::remove_file(daemon.join("daemon.sock")).unwrap();
         fs::remove_file(daemon.join("touch.sock")).unwrap();
         fs::remove_file(worker.join("broker.sock")).unwrap();
-        restore_from(&backup, &home, passphrase(), true, false).unwrap();
+        restore_from(&backup, &home, passphrase(), true, false, true).unwrap();
         assert_eq!(
             fs::read(decoy.join("daemon.sock")).unwrap(),
             b"persistent decoy"

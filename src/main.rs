@@ -143,6 +143,9 @@ enum BackupCommands {
         /// Read the passphrase from a pipe or file
         #[arg(long)]
         passphrase_stdin: bool,
+        /// Allow decryption to use about 4 GiB of memory
+        #[arg(long)]
+        allow_high_memory: bool,
     },
     /// Restore an encrypted backup to its original home directory
     Restore {
@@ -164,6 +167,9 @@ enum BackupCommands {
         /// Read the passphrase from a pipe or file
         #[arg(long)]
         passphrase_stdin: bool,
+        /// Allow decryption to use about 4 GiB of memory
+        #[arg(long)]
+        allow_high_memory: bool,
     },
 }
 
@@ -211,7 +217,8 @@ fn main() {
             BackupCommands::Verify {
                 input,
                 passphrase_stdin,
-            } => commands::backup::verify(&input, passphrase_stdin),
+                allow_high_memory,
+            } => commands::backup::verify(&input, passphrase_stdin, allow_high_memory),
             BackupCommands::Restore {
                 input,
                 trust,
@@ -219,6 +226,7 @@ fn main() {
                 confirm_stopped,
                 restore_keychain,
                 passphrase_stdin,
+                allow_high_memory,
             } => commands::backup::restore(
                 &input,
                 trust,
@@ -226,6 +234,7 @@ fn main() {
                 confirm_stopped,
                 restore_keychain,
                 passphrase_stdin,
+                allow_high_memory,
             ),
         },
         Some(Commands::Stack(sub)) => match sub {

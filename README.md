@@ -218,6 +218,10 @@ For automation, `backup capture`, `verify`, and `restore` accept `--passphrase-s
 password manager supplies the passphrase through a pipe. Capture does not prompt for confirmation
 in this mode.
 
+Verification and restore normally limit scrypt to about 256 MiB of memory. If a backup exceeds
+that limit, `--allow-high-memory` permits up to about 4 GiB; use it only on a machine with enough
+free memory and for a trusted backup. Capture refuses backups above that supported maximum.
+
 `verify` authenticates and reads the entire archive, but is not a substitute for a test restore.
 Before erasing the original machine, test a restore on a clean machine or VM with the **same home
 path**, install Synapse and its dependencies, and check sessions, memories, plugins, MCP connections,
