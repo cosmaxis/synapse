@@ -233,8 +233,9 @@ synapse setup-shell
 ```
 
 `--force` preserves existing paths in adjacent `.synapse-before-*` directories instead of deleting
-them. Omit it to refuse any collision. Keychains are left unchanged by default and remain in the
-encrypted backup. To restore them, log out of the original account and rerun with
+them. Omit it to refuse any collision. Restore needs enough free space for a temporary encrypted
+copy of the backup as well as the extracted files. Keychains are left unchanged by default and
+remain in the encrypted backup. To restore them, log out of the original account and rerun with
 `--restore-keychain`, for example from a separate administrator account using the original HOME,
 or use macOS Migration Assistant. Do not replace a live Keychain. Unlocking may require the original
 login password. Repeating restore also re-applies the OMP files and preserves existing paths aside.

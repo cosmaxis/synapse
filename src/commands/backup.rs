@@ -124,7 +124,7 @@ pub fn capture(
 
 pub fn verify(input: &Path, passphrase_stdin: bool, allow_high_memory: bool) -> io::Result<()> {
     let passphrase = secrets::prompt_passphrase(passphrase_stdin)?;
-    let manifest = verify_file(input, passphrase, allow_high_memory)?;
+    let manifest = verify_file(File::open(input)?, passphrase, allow_high_memory)?;
     println!("Backup verified: {}", input.display());
     println!("Original home: {}", manifest.home.display());
     println!("Captured paths: {}", manifest.roots.len());
@@ -958,7 +958,7 @@ fn is_browser_singleton(path: &Path, root: &Path, target: &Path) -> bool {
 }
 
 fn open_backup(
-    input: &Path,
+    input: impl Read + Seek,
     passphrase: SecretString,
     allow_high_memory: bool,
 ) -> io::Result<impl Read> {
@@ -967,7 +967,8 @@ fn open_backup(
     } else {
         DEFAULT_SCRYPT_WORK_FACTOR
     };
-    let mut input = BufReader::new(File::open(input)?);
+    let mut input = BufReader::new(input);
+    input.rewind()?;
     ensure_recoverable_work_factor(&mut input, limit)?;
     input.rewind()?;
     let decryptor = age::Decryptor::new(input).map_err(invalid)?;
@@ -1036,7 +1037,7 @@ fn allowed_entry(path: &Path, roots: &[PathBuf]) -> bool {
 }
 
 fn verify_file(
-    input: &Path,
+    input: impl Read + Seek,
     passphrase: SecretString,
     allow_high_memory: bool,
 ) -> io::Result<Manifest> {
@@ -1104,7 +1105,7 @@ fn verify_file(
 }
 
 fn extract_to(
-    input: &Path,
+    input: &mut File,
     passphrase: SecretString,
     stage: &Path,
     allow_high_memory: bool,
@@ -1189,6 +1190,12 @@ fn reject_skipped_keychain_symlinks(stage: &Path, roots: &[PathBuf]) -> io::Resu
     Ok(())
 }
 
+fn snapshot_backup(input: &Path, home: &Path) -> io::Result<File> {
+    let mut snapshot = tempfile::tempfile_in(home)?;
+    io::copy(&mut File::open(input)?, &mut snapshot)?;
+    Ok(snapshot)
+}
+
 fn restore_from(
     input: &Path,
     home: &Path,
@@ -1197,7 +1204,28 @@ fn restore_from(
     restore_keychain: bool,
     allow_high_memory: bool,
 ) -> io::Result<(Vec<PathBuf>, bool)> {
-    let manifest = verify_file(input, passphrase.clone(), allow_high_memory)?;
+    let mut snapshot = snapshot_backup(input, home)?;
+    let manifest = verify_file(&mut snapshot, passphrase.clone(), allow_high_memory)?;
+    restore_verified(
+        &mut snapshot,
+        manifest,
+        home,
+        passphrase,
+        force,
+        restore_keychain,
+        allow_high_memory,
+    )
+}
+
+fn restore_verified(
+    input: &mut File,
+    manifest: Manifest,
+    home: &Path,
+    passphrase: SecretString,
+    force: bool,
+    restore_keychain: bool,
+    allow_high_memory: bool,
+) -> io::Result<(Vec<PathBuf>, bool)> {
     let keychain = Path::new("Library/Keychains");
     if !restore_keychain
         && manifest
@@ -1481,7 +1509,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let backup = directory.path().join("high-memory.age");
         fs::write(&backup, header(DEFAULT_SCRYPT_WORK_FACTOR + 1)).unwrap();
-        let error = match open_backup(&backup, passphrase(), false) {
+        let error = match open_backup(File::open(&backup).unwrap(), passphrase(), false) {
             Ok(_) => panic!("high-memory backup accepted without opt-in"),
             Err(error) => error,
         };
@@ -1505,10 +1533,14 @@ mod tests {
 
         for allow_high_memory in [false, true] {
             let mut plaintext = String::new();
-            open_backup(&backup, passphrase(), allow_high_memory)
-                .unwrap()
-                .read_to_string(&mut plaintext)
-                .unwrap();
+            open_backup(
+                File::open(&backup).unwrap(),
+                passphrase(),
+                allow_high_memory,
+            )
+            .unwrap()
+            .read_to_string(&mut plaintext)
+            .unwrap();
             assert_eq!(plaintext, "recoverable");
         }
     }
@@ -1528,7 +1560,7 @@ mod tests {
                 .windows(secret.len())
                 .any(|bytes| bytes == secret));
         }
-        verify_file(&backup, passphrase(), true).unwrap();
+        verify_file(File::open(&backup).unwrap(), passphrase(), true).unwrap();
         assert!(restore_from(&backup, &home, passphrase(), false, false, true).is_err());
         assert_eq!(
             fs::read(home.join(".omp/agent/sessions/session.jsonl")).unwrap(),
@@ -1568,6 +1600,43 @@ mod tests {
         assert!(saved
             .iter()
             .any(|path| path.join("agent/config.yml").is_file()));
+    }
+
+    #[test]
+    fn restore_uses_verified_snapshot_after_backup_path_is_replaced() {
+        let (directory, home, mut manifest) = fixture();
+        let backup = directory.path().join("backup.age");
+        let replacement = directory.path().join("replacement.age");
+        capture_to(&backup, &manifest, passphrase()).unwrap();
+
+        fs::write(home.join(".omp/agent/config.yml"), b"replacement model").unwrap();
+        manifest
+            .environment
+            .insert("SYNAPSE_TEST_TOKEN".into(), "replacement credential".into());
+        capture_to(&replacement, &manifest, passphrase()).unwrap();
+
+        let mut snapshot = snapshot_backup(&backup, &home).unwrap();
+        let verified = verify_file(&mut snapshot, passphrase(), true).unwrap();
+        fs::rename(&replacement, &backup).unwrap();
+        fs::write(home.join(".omp/agent/config.yml"), b"current model").unwrap();
+
+        restore_verified(
+            &mut snapshot,
+            verified,
+            &home,
+            passphrase(),
+            true,
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(home.join(".omp/agent/config.yml")).unwrap(),
+            b"model: chosen-model"
+        );
+        let credentials = fs::read_to_string(home.join(".config/synapse/secrets.env")).unwrap();
+        assert!(credentials.contains("synthetic credential"));
+        assert!(!credentials.contains("replacement credential"));
     }
 
     #[test]
@@ -1949,7 +2018,7 @@ mod tests {
         fs::remove_file(&target).unwrap();
         let socket = std::os::unix::net::UnixListener::bind(&target).unwrap();
         capture_to(&backup, &manifest, passphrase()).unwrap();
-        verify_file(&backup, passphrase(), true).unwrap();
+        verify_file(File::open(&backup).unwrap(), passphrase(), true).unwrap();
         drop(socket);
         fs::remove_file(&target).unwrap();
         let stale_backup = directory.path().join("stale-singleton.age");
@@ -2013,7 +2082,7 @@ mod tests {
         };
         let backup = directory.path().join("runtime.age");
         capture_to(&backup, &manifest, passphrase()).unwrap();
-        verify_file(&backup, passphrase(), true).unwrap();
+        verify_file(File::open(&backup).unwrap(), passphrase(), true).unwrap();
         drop((first, second, third, fourth));
         fs::remove_file(ssh_agent.join("s.test")).unwrap();
         fs::remove_file(daemon.join("daemon.sock")).unwrap();
