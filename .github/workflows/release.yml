@@ -17,12 +17,13 @@ env:
 jobs:
   # ── Version gate ───────────────────────────────────────────────────────────
   #
-  # Runs before the 4 builds so a mistyped tag costs seconds, not a full matrix.
+  # Runs before the 2 builds so a mistyped tag costs seconds, not a full matrix.
   # A tag that disagrees with Cargo.toml would publish synapse-<tag>-<target>
   # assets under a version the installer resolves but cannot match, so this is
   # a hard failure rather than a warning.
   version:
     name: version gate
+    timeout-minutes: 10
     runs-on:
       group: Default
       labels:
@@ -63,6 +64,7 @@ jobs:
   # pool starved every release for ~8h until GitHub auto-cancelled the jobs.
   build:
     name: build ${{ matrix.target }}
+    timeout-minutes: 30
     needs: version
     runs-on: ${{ fromJSON(matrix.runs_on) }}
     strategy:
@@ -129,6 +131,7 @@ jobs:
   # ── Collect, checksum, publish ─────────────────────────────────────────────
   release:
     name: publish release
+    timeout-minutes: 15
     needs: [version, build]
     runs-on:
       group: Default
@@ -142,8 +145,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # merge-multiple flattens all 4 artifacts into dist/ with no per-artifact
-      # subdirectories, which is what keeps checksums.txt filenames bare.
+      # merge-multiple flattens both ARM64 artifacts into dist/ with no
+      # per-artifact subdirectories, keeping checksums.txt filenames bare.
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -162,26 +165,42 @@ jobs:
           [ "$count" = 2 ] || { echo "::error::expected 2 tarballs, found $count"; exit 1; }
           sha256sum -c checksums.txt
 
-      # Package versions are read from the same nix/*.nix files the flake
-      # packages — each carries a literal `version = "X"` attr. Grep keeps
-      # the publish job dependency-free (fleet runners have no nix).
+      # herdr comes from pkgs.herdr in flake.nix on ARM64 targets, so evaluate
+      # `.#herdr.version` via nix when available (falling back to nix/herdr.nix
+      # only if nix is absent). omp and skillshare carry literal versions in
+      # their nix/*.nix definitions.
       - name: release notes
         env:
           VERSION: ${{ needs.version.outputs.version }}
         run: |
           set -euo pipefail
+          if [ -r /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh ]; then
+            set +u
+            . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh
+            set -u
+          elif [ -x /nix/var/nix/profiles/default/bin/nix ]; then
+            export PATH="/nix/var/nix/profiles/default/bin:$PATH"
+          fi
+
           ver() { grep -m1 '^  version = "' "nix/$1.nix" | cut -d'"' -f2; }
-          herdr="$(ver herdr)"
+          herdr=""
+          if command -v nix >/dev/null 2>&1; then
+            herdr="$(nix eval --extra-experimental-features 'nix-command flakes' .#herdr.version --raw 2>/dev/null || true)"
+          fi
+          if [ -z "$herdr" ]; then
+            echo "::warning::nix eval .#herdr.version unavailable; falling back to nix/herdr.nix"
+            herdr="$(ver herdr)"
+          fi
           omp="$(ver omp)"
           skillshare="$(ver skillshare)"
           [ -n "$herdr" ] && [ -n "$omp" ] && [ -n "$skillshare" ] \
-            || { echo "::error::failed to read managed package versions from nix/*.nix"; exit 1; }
+            || { echo "::error::failed to read managed package versions"; exit 1; }
 
           {
             echo "## Install"
             echo
             echo '```sh'
-            echo 'curl -sfS https://synapse.cosmaxis.com/install | sh'
+            echo 'curl -fsSL https://synapse.cosmaxis.com/install | sh'
             echo '```'
             echo
             echo "## Managed packages"
@@ -198,7 +217,11 @@ jobs:
 
           if [ -f CHANGELOG.md ]; then
             # Capture everything under `## [<version>]` up to the next `## [`.
-            section="$(awk "/^## \[${VERSION}\]/{flag=1; next} /^## \[/{flag=0} flag" CHANGELOG.md)"
+            section="$(awk -v ver="$VERSION" '
+              $0 == "## [" ver "]" || index($0, "## [" ver "] ") == 1 { flag=1; next }
+              /^## \[/ { flag=0 }
+              flag
+            ' CHANGELOG.md)"
           else
             section=""
           fi

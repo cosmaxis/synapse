@@ -62,6 +62,30 @@ pub fn run() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsString;
+    use tempfile::TempDir;
+
+    struct EnvGuard {
+        key: &'static str,
+        prev: Option<OsString>,
+    }
+
+    impl EnvGuard {
+        fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+            let prev = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
 
     /// `append` writes through `log_path()`, which is derived from
     /// `XDG_CONFIG_HOME`. Setting it lets us exercise the real code path
@@ -72,29 +96,9 @@ mod tests {
         let _guard = crate::test_utils::XDG_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-
-        let dir = std::env::temp_dir().join(format!(
-            "synapse-log-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .subsec_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let previous = std::env::var_os("XDG_CONFIG_HOME");
-        std::env::set_var("XDG_CONFIG_HOME", &dir);
-
-        let result = f(&dir);
-
-        match previous {
-            Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
-            None => std::env::remove_var("XDG_CONFIG_HOME"),
-        }
-        std::fs::remove_dir_all(&dir).ok();
-
-        result
+        let dir = TempDir::new().unwrap();
+        let _env = EnvGuard::set("XDG_CONFIG_HOME", dir.path());
+        f(dir.path())
     }
 
     #[test]

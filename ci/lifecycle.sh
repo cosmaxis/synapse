@@ -152,8 +152,9 @@ stage_uninstall() {
   check "managed block in rc before uninstall" \
     "grep -q '>>> synapse >>>' \"$FAKE_HOME/.bashrc\""
 
-  HOME="$FAKE_HOME" XDG_CONFIG_HOME="$XDG_CONFIG_HOME" \
-    "$SYNAPSE" uninstall --all 2>&1 | head -10
+  uninstall_out="$(HOME="$FAKE_HOME" XDG_CONFIG_HOME="$XDG_CONFIG_HOME" \
+    "$SYNAPSE" uninstall --all 2>&1)"
+  printf '%s\n' "$uninstall_out" | awk 'NR <= 10'
 
   # Outcome: state is empty.
   pkg_count="$(jq '.packages | length' "$STATE_FILE" 2>/dev/null || echo -1)"

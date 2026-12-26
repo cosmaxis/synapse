@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Verify install.sh end to end without needing a published GitHub release.
 #
-# Builds a fake release layout (four tarballs, each holding a stub `synapse`,
-# plus a real checksums.txt), serves it over localhost HTTP, and points
-# install.sh at it through SYNAPSE_BASE_URL.
+# Builds a fake release layout (two ARM64 tarballs, each holding a stub
+# `synapse`, plus a real checksums.txt), serves it over localhost HTTP, and
+# points install.sh at it through SYNAPSE_BASE_URL.
 #
 # The load-bearing case is the corrupted checksum: it must abort with a
 # non-zero exit and leave nothing installed. A verifier that only ever sees
@@ -11,7 +11,7 @@
 #
 # Usage: ci/install-check.sh
 #
-# shellcheck disable=SC2329  # helpers run indirectly, via `check` and `trap`
+# shellcheck disable=SC2317,SC2329  # helpers run indirectly, via `check` and `trap`
 set -euo pipefail
 
 INSTALLER="${INSTALLER:-./install.sh}"
@@ -274,6 +274,49 @@ BIN6="$WORK/bin6"
 check_fails "plain http on a non-local host exits non-zero" \
   run_installer_at "http://example.com/synapse" "$BIN6" "$WORK/run6.log"
 check "nothing installed for an untrusted URL" test ! -e "$BIN6/synapse"
+
+# ==========================================================================
+echo "== malformed localhost port is refused"
+# ==========================================================================
+BIN7="$WORK/bin7"
+check_fails "malformed localhost port http://127.0.0.1:80evil.com exits non-zero" \
+  run_installer_at "http://127.0.0.1:80evil.com" "$BIN7" "$WORK/run7.log"
+check "malformed localhost port explains rejection" \
+  grep -qi "invalid port" "$WORK/run7.log"
+check "nothing installed for malformed localhost port" test ! -e "$BIN7/synapse"
+
+# ==========================================================================
+echo "== URL with userinfo (@) is refused"
+# ==========================================================================
+BIN8="$WORK/bin8"
+check_fails "userinfo URL https://user@example.com exits non-zero" \
+  run_installer_at "https://user@example.com" "$BIN8" "$WORK/run8.log"
+check "userinfo URL explains rejection" \
+  grep -qi "userinfo" "$WORK/run8.log"
+check "nothing installed for userinfo URL" test ! -e "$BIN8/synapse"
+
+# ==========================================================================
+echo "== non-64-hex checksum is refused"
+# ==========================================================================
+python3 - "$RELEASE/checksums.txt" "$EXPECT_TARGET" <<'PY'
+import sys
+path, target = sys.argv[1], sys.argv[2]
+lines = []
+for line in open(path):
+    _, _, name = line.partition('  ')
+    if name.strip().endswith(f'-{target}.tar.gz'):
+        lines.append(f'not-a-valid-sha256  {name.lstrip()}')
+    else:
+        lines.append(line)
+open(path, 'w').write(''.join(lines))
+PY
+BIN9="$WORK/bin9"
+check_fails "non-64-hex checksum exits non-zero" \
+  run_installer "$BIN9" "$WORK/run9.log"
+check "non-64-hex checksum explains invalid digest" \
+  grep -qi "64-character hex" "$WORK/run9.log"
+check "nothing installed for invalid checksum format" test ! -e "$BIN9/synapse"
+cp "$WORK/checksums.good" "$RELEASE/checksums.txt"
 
 # ==========================================================================
 if [ "$fail" -ne 0 ]; then

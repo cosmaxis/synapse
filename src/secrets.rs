@@ -13,14 +13,57 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use age::secrecy::{ExposeSecret, SecretString};
 
 pub const STACK_SECRETS_FILE: &str = "secrets.age";
+/// Default scrypt work factor (`N = 2^18`, ~256 MiB RAM).
+pub const DEFAULT_SCRYPT_WORK_FACTOR: u8 = 18;
+/// Maximum scrypt work factor permitted when `--allow-high-memory` is enabled (`N = 2^22`, ~4 GiB RAM).
+pub const MAX_SCRYPT_WORK_FACTOR: u8 = 22;
+/// Maximum allowed `secrets.age` file size before decryption (4 MiB).
+pub const MAX_SNAPSHOT_BYTES: u64 = 4 * 1024 * 1024;
 const SECRET_FORMAT_VERSION: u8 = 1;
 const LOCAL_SECRETS_FILE: &str = "secrets.env";
+const LOCAL_FISH_SECRETS_FILE: &str = "secrets.fish";
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct SecretSnapshot {
     version: u8,
     values: BTreeMap<String, String>,
+}
+
+/// Build an scrypt recipient pinned to [`DEFAULT_SCRYPT_WORK_FACTOR`] so captures
+/// never exceed the work factor that default verification/restore accepts.
+pub fn new_scrypt_recipient(passphrase: SecretString) -> age::scrypt::Recipient {
+    let mut recipient = age::scrypt::Recipient::new(passphrase);
+    // Pin to DEFAULT_SCRYPT_WORK_FACTOR in real binaries so fast machines never
+    // emit an archive rejected by default verification; use a lower bounded work
+    // factor in unoptimized unit tests so `cargo test` stays fast.
+    #[cfg(not(test))]
+    let work_factor = DEFAULT_SCRYPT_WORK_FACTOR;
+    #[cfg(test)]
+    let work_factor = 12.min(DEFAULT_SCRYPT_WORK_FACTOR);
+    recipient.set_work_factor(work_factor);
+    recipient
+}
+
+/// Build an age [`age::Encryptor`] whose scrypt recipient is pinned to
+/// [`DEFAULT_SCRYPT_WORK_FACTOR`].
+#[allow(dead_code)]
+pub fn scrypt_encryptor(passphrase: SecretString) -> age::Encryptor {
+    let recipient = new_scrypt_recipient(passphrase);
+    age::Encryptor::with_recipients(std::iter::once(&recipient as &dyn age::Recipient))
+        .expect("single scrypt recipient is always valid")
+}
+
+/// Build an scrypt identity bounded to [`DEFAULT_SCRYPT_WORK_FACTOR`] (or
+/// [`MAX_SCRYPT_WORK_FACTOR`] when `allow_high_memory` is true).
+pub fn scrypt_identity(passphrase: SecretString, allow_high_memory: bool) -> age::scrypt::Identity {
+    let mut identity = age::scrypt::Identity::new(passphrase);
+    identity.set_max_work_factor(if allow_high_memory {
+        MAX_SCRYPT_WORK_FACTOR
+    } else {
+        DEFAULT_SCRYPT_WORK_FACTOR
+    });
+    identity
 }
 
 pub fn prompt_new_passphrase(from_stdin: bool) -> io::Result<SecretString> {
@@ -112,7 +155,7 @@ pub fn write_snapshot(
     };
     let plaintext = serde_json::to_vec(&snapshot)
         .map_err(|error| io::Error::other(format!("cannot encode secret snapshot: {error}")))?;
-    let recipient = age::scrypt::Recipient::new(passphrase.clone());
+    let recipient = new_scrypt_recipient(passphrase.clone());
     let ciphertext = age::encrypt(&recipient, &plaintext)
         .map_err(|error| io::Error::other(format!("cannot encrypt secret snapshot: {error}")))?;
     write_private(path, &ciphertext)
@@ -122,13 +165,48 @@ pub fn read_snapshot(
     path: &Path,
     passphrase: SecretString,
 ) -> io::Result<BTreeMap<String, String>> {
-    let ciphertext = fs::read(path)?;
-    let identity = age::scrypt::Identity::new(passphrase);
-    let plaintext = age::decrypt(&identity, &ciphertext).map_err(|_| {
-        io::Error::new(
+    read_snapshot_with_options(path, passphrase, false)
+}
+
+pub fn read_snapshot_with_options(
+    path: &Path,
+    passphrase: SecretString,
+    allow_high_memory: bool,
+) -> io::Result<BTreeMap<String, String>> {
+    let file = fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if metadata.len() > MAX_SNAPSHOT_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "secret snapshot exceeds maximum size of {} bytes",
+                MAX_SNAPSHOT_BYTES
+            ),
+        ));
+    }
+    let mut ciphertext = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_SNAPSHOT_BYTES + 1)
+        .read_to_end(&mut ciphertext)?;
+    if ciphertext.len() as u64 > MAX_SNAPSHOT_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "secret snapshot exceeds maximum size of {} bytes",
+                MAX_SNAPSHOT_BYTES
+            ),
+        ));
+    }
+
+    let identity = scrypt_identity(passphrase, allow_high_memory);
+    let plaintext = age::decrypt(&identity, &ciphertext).map_err(|error| match error {
+        age::DecryptError::ExcessiveWork { .. } => io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("secret snapshot requires too much decryption work for this machine: {error}"),
+        ),
+        _ => io::Error::new(
             io::ErrorKind::InvalidData,
             "wrong secret snapshot passphrase or corrupted snapshot",
-        )
+        ),
     })?;
     let snapshot: SecretSnapshot = serde_json::from_slice(&plaintext).map_err(|_| {
         io::Error::new(
@@ -144,6 +222,21 @@ pub fn read_snapshot(
     }
     validate_values(&snapshot.values)?;
     Ok(snapshot.values)
+}
+
+#[allow(dead_code)]
+pub fn local_fish_environment_path() -> Result<PathBuf, String> {
+    let dir = crate::state::config_dir();
+    if dir.is_relative() {
+        return Err(
+            "cannot resolve an absolute Synapse config directory for secrets.fish".to_string(),
+        );
+    }
+    Ok(local_fish_environment_path_for(&dir))
+}
+
+pub fn local_fish_environment_path_for(config_dir: &Path) -> PathBuf {
+    config_dir.join(LOCAL_FISH_SECRETS_FILE)
 }
 
 pub fn write_local_environment(values: &BTreeMap<String, String>) -> io::Result<PathBuf> {
@@ -191,7 +284,20 @@ pub(crate) fn write_local_environment_at(
         content.push('\n');
     }
 
+    let mut fish_content = String::from("# Generated by Synapse. Contains secrets; mode 0600.\n");
+    for (name, value) in &merged {
+        fish_content.push_str("set -gx ");
+        fish_content.push_str(name);
+        fish_content.push(' ');
+        fish_content.push_str(&fish_quote(value));
+        fish_content.push('\n');
+    }
+
     write_private(&path, content.as_bytes())?;
+    write_private(
+        &local_fish_environment_path_for(dir),
+        fish_content.as_bytes(),
+    )?;
     Ok(path)
 }
 
@@ -293,6 +399,24 @@ pub(crate) fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
+/// Quote a value for Fish shell single-quoted strings.
+///
+/// Inside Fish single quotes, only `\` and `'` are special (`\\` yields `\`,
+/// `\'` yields `'`); `$`, `"`, whitespace, tabs, and newlines are all literal.
+pub(crate) fn fish_quote(value: &str) -> String {
+    let mut quoted = String::with_capacity(value.len() + 2);
+    quoted.push('\'');
+    for ch in value.chars() {
+        match ch {
+            '\\' => quoted.push_str("\\\\"),
+            '\'' => quoted.push_str("\\'"),
+            _ => quoted.push(ch),
+        }
+    }
+    quoted.push('\'');
+    quoted
+}
+
 fn write_private(path: &Path, contents: &[u8]) -> io::Result<()> {
     let parent = path.parent().ok_or_else(|| {
         io::Error::new(
@@ -333,6 +457,79 @@ fn write_private(path: &Path, contents: &[u8]) -> io::Result<()> {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    /// Parse Fish `set -gx NAME '...'` records generated by this module,
+    /// implementing Fish's exact single-quoted string unescaping (`\\` and `\'`).
+    fn parse_fish_environment(content: &str) -> BTreeMap<String, String> {
+        let mut values = BTreeMap::new();
+        let mut rest = content;
+        loop {
+            rest = rest.trim_start_matches(char::is_whitespace);
+            if rest.is_empty() {
+                break;
+            }
+            if let Some(comment) = rest.strip_prefix('#') {
+                match comment.find('\n') {
+                    Some(idx) => rest = &comment[idx + 1..],
+                    None => break,
+                }
+                continue;
+            }
+            let record = rest
+                .strip_prefix("set -gx ")
+                .expect("expected `set -gx ` record");
+            let space = record
+                .find(' ')
+                .expect("expected space after variable name");
+            let name = &record[..space];
+            assert!(valid_env_name(name), "invalid env name {name:?}");
+            let after_name = &record[space + 1..];
+            let mut chars = after_name.chars();
+            assert_eq!(chars.next(), Some('\''), "expected opening single quote");
+            let mut decoded = String::new();
+            let mut closed = false;
+            while let Some(ch) = chars.next() {
+                match ch {
+                    '\\' => match chars.next() {
+                        Some('\\') => decoded.push('\\'),
+                        Some('\'') => decoded.push('\''),
+                        Some(other) => {
+                            decoded.push('\\');
+                            decoded.push(other);
+                        }
+                        None => panic!("unterminated escape in fish single quote"),
+                    },
+                    '\'' => {
+                        closed = true;
+                        break;
+                    }
+                    other => decoded.push(other),
+                }
+            }
+            assert!(closed, "unterminated fish single quote for {name}");
+            let remaining = chars.as_str();
+            assert!(
+                remaining.is_empty() || remaining.starts_with('\n'),
+                "unexpected trailing data in fish record for {name}: {remaining:?}"
+            );
+            values.insert(name.to_string(), decoded);
+            rest = remaining;
+        }
+        values
+    }
+
+    fn extract_age_scrypt_work_factor(ciphertext: &[u8]) -> u8 {
+        let header = String::from_utf8_lossy(ciphertext);
+        for line in header.lines() {
+            if let Some(rest) = line.strip_prefix("-> scrypt ") {
+                let mut parts = rest.split_whitespace();
+                let _salt = parts.next().expect("scrypt salt");
+                let log_n = parts.next().expect("scrypt work factor");
+                return log_n.parse().expect("numeric scrypt work factor");
+            }
+        }
+        panic!("no scrypt stanza found in age header");
+    }
 
     #[test]
     fn piped_passphrase_preserves_tabs_and_decrypts_legacy_snapshots() {
@@ -390,6 +587,91 @@ mod tests {
     }
 
     #[test]
+    fn encrypted_snapshot_stays_within_default_scrypt_work_factor() {
+        fn synthetic_age_header(work_factor: u8) -> Vec<u8> {
+            let mut bytes = format!(
+                "age-encryption.org/v1\n-> scrypt AAAAAAAAAAAAAAAAAAAAAA {work_factor}\n\
+                 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n\
+                 --- AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n"
+            )
+            .into_bytes();
+            bytes.extend_from_slice(&[0; 16]);
+            bytes
+        }
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join(STACK_SECRETS_FILE);
+        let values = BTreeMap::from([("TOKEN".to_string(), "value".to_string())]);
+        let passphrase = SecretString::from("work-factor-test".to_string());
+
+        write_snapshot(&path, &values, &passphrase).unwrap();
+        let ciphertext = fs::read(&path).unwrap();
+        let work_factor = extract_age_scrypt_work_factor(&ciphertext);
+        assert!(
+            work_factor <= DEFAULT_SCRYPT_WORK_FACTOR,
+            "snapshot work factor {work_factor} exceeded DEFAULT_SCRYPT_WORK_FACTOR ({DEFAULT_SCRYPT_WORK_FACTOR})"
+        );
+        assert_eq!(read_snapshot(&path, passphrase.clone()).unwrap(), values);
+
+        // Also verify scrypt_encryptor stays within DEFAULT_SCRYPT_WORK_FACTOR.
+        let mut streamed = Vec::new();
+        let encryptor = scrypt_encryptor(passphrase.clone());
+        let mut writer = encryptor.wrap_output(&mut streamed).unwrap();
+        writer.write_all(b"payload").unwrap();
+        writer.finish().unwrap();
+        let streamed_wf = extract_age_scrypt_work_factor(&streamed);
+        assert!(
+            streamed_wf <= DEFAULT_SCRYPT_WORK_FACTOR,
+            "streamed work factor {streamed_wf} exceeded DEFAULT_SCRYPT_WORK_FACTOR ({DEFAULT_SCRYPT_WORK_FACTOR})"
+        );
+
+        // Verify a snapshot claiming work factor above DEFAULT_SCRYPT_WORK_FACTOR is rejected
+        // by default read_snapshot without performing expensive work.
+        let high_path = dir.path().join("high-work.age");
+        fs::write(
+            &high_path,
+            synthetic_age_header(DEFAULT_SCRYPT_WORK_FACTOR + 1),
+        )
+        .unwrap();
+        let err = read_snapshot(&high_path, passphrase.clone()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            err.to_string().contains("too much decryption work"),
+            "unexpected error: {err}"
+        );
+
+        // And work factor above MAX_SCRYPT_WORK_FACTOR is rejected even with allow_high_memory.
+        let extreme_path = dir.path().join("extreme-work.age");
+        fs::write(
+            &extreme_path,
+            synthetic_age_header(MAX_SCRYPT_WORK_FACTOR + 1),
+        )
+        .unwrap();
+        let extreme_err = read_snapshot_with_options(&extreme_path, passphrase, true).unwrap_err();
+        assert_eq!(extreme_err.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            extreme_err.to_string().contains("too much decryption work"),
+            "unexpected error: {extreme_err}"
+        );
+    }
+
+    #[test]
+    fn read_snapshot_rejects_oversized_file() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join(STACK_SECRETS_FILE);
+        let file = fs::File::create(&path).unwrap();
+        file.set_len(MAX_SNAPSHOT_BYTES + 1).unwrap();
+        drop(file);
+
+        let err = read_snapshot(&path, SecretString::from("pass".to_string())).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            err.to_string().contains("exceeds maximum size"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
     fn local_environment_is_shell_quoted_and_private() {
         let quoted = shell_quote("a'$(not executed)\nvalue");
         assert_eq!(quoted, "'a'\\''$(not executed)\nvalue'");
@@ -402,6 +684,48 @@ mod tests {
             fs::metadata(path).unwrap().permissions().mode() & 0o777,
             0o600
         );
+    }
+
+    #[test]
+    fn fish_environment_created_mode_0600_and_handles_special_characters() {
+        let dir = tempdir().unwrap();
+        let values = BTreeMap::from([
+            ("BACKSLASH".to_string(), r"foo\bar".to_string()),
+            ("TRAILING_BS".to_string(), r"trailing\".to_string()),
+            ("DOUBLE_BS".to_string(), r"double\\".to_string()),
+            ("BS_QUOTE".to_string(), r"\'".to_string()),
+            ("SINGLE_QUOTES".to_string(), "it's 'quoted'".to_string()),
+            ("DOLLAR_VAR".to_string(), "$HOME $(whoami)".to_string()),
+            ("DOUBLE_QUOTES".to_string(), "\"quoted\"".to_string()),
+            ("SPACES_TABS".to_string(), "a b\tc  d".to_string()),
+            ("MULTILINE".to_string(), "line1\nline2\nline3".to_string()),
+        ]);
+
+        let env_path = write_local_environment_at(dir.path(), &values).unwrap();
+        let fish_path = local_fish_environment_path_for(dir.path());
+
+        assert!(env_path.exists());
+        assert!(fish_path.exists(), "sibling secrets.fish was not created");
+        assert_eq!(
+            fs::metadata(&env_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(&fish_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let fish_content = fs::read_to_string(&fish_path).unwrap();
+        assert!(fish_content.contains("set -gx BACKSLASH 'foo\\\\bar'\n"));
+        assert!(fish_content.contains("set -gx TRAILING_BS 'trailing\\\\'\n"));
+        assert!(fish_content.contains("set -gx DOUBLE_BS 'double\\\\\\\\'\n"));
+        assert!(fish_content.contains("set -gx BS_QUOTE '\\\\\\''\n"));
+
+        let parsed_posix =
+            parse_local_environment(&fs::read_to_string(&env_path).unwrap()).unwrap();
+        let parsed_fish = parse_fish_environment(&fish_content);
+        assert_eq!(parsed_posix, values);
+        assert_eq!(parsed_fish, values);
     }
 
     #[test]
@@ -462,6 +786,10 @@ mod tests {
         assert_eq!(parsed["A_TOKEN"], "line1\nline2");
         assert_eq!(parsed["A_QUOTED"], "it's 'x'");
         assert_eq!(parsed["B_TOKEN"], "b-secret");
+
+        let fish_path = local_fish_environment_path().unwrap();
+        let parsed_fish = parse_fish_environment(&fs::read_to_string(&fish_path).unwrap());
+        assert_eq!(parsed_fish, parsed);
 
         match prev {
             Some(value) => std::env::set_var("XDG_CONFIG_HOME", value),

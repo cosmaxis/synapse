@@ -12,9 +12,14 @@
 //! Re-running the installer replaces the block in place rather than appending a
 //! second copy, so PATH never accumulates duplicates.
 
-use std::fs;
-use std::io;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static RC_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Opening marker of the managed block.
 pub const MARKER_START: &str = "# >>> synapse >>>";
@@ -80,7 +85,7 @@ impl Shell {
             Shell::Fish => concat!(
                 "# Synapse managed packages\n",
                 "set synapse_managed_profile \"$HOME/.local/share/synapse/profile\"\n",
-                "if set -q SYNAPSE_PROFILE\n",
+                "if set -q SYNAPSE_PROFILE; and test -n \"$SYNAPSE_PROFILE\"\n",
                 "    set synapse_managed_profile \"$SYNAPSE_PROFILE\"\n",
                 "end\n",
                 "if test -d \"$synapse_managed_profile/bin\"\n",
@@ -108,9 +113,9 @@ impl Shell {
             ),
             Shell::Fish => concat!(
                 "# Synapse encrypted secrets\n",
-                "set -g synapse_secrets \"$HOME/.config/synapse/secrets.env\"\n",
+                "set -g synapse_secrets \"$HOME/.config/synapse/secrets.fish\"\n",
                 "if set -q XDG_CONFIG_HOME; and test -n \"$XDG_CONFIG_HOME\"\n",
-                "    set -g synapse_secrets \"$XDG_CONFIG_HOME/synapse/secrets.env\"\n",
+                "    set -g synapse_secrets \"$XDG_CONFIG_HOME/synapse/secrets.fish\"\n",
                 "end\n",
                 "if test -r \"$synapse_secrets\"\n",
                 "    source \"$synapse_secrets\"\n",
@@ -271,22 +276,24 @@ fn remove_managed_lines(content: &str) -> (Vec<Kept<'_>>, bool) {
     (tidy(kept), had_marker)
 }
 
-/// Collapse consecutive and trailing blank lines left behind by a removed
-/// block, so repeated install/uninstall cycles do not accumulate whitespace.
+/// Preserve every user line outside Synapse's own sentinel markers verbatim.
+///
+/// Blank lines outside `MARKER_START`..`MARKER_END` belong to the user's rc
+/// file and must never be collapsed or trimmed.
 fn tidy(kept: Vec<Kept<'_>>) -> Vec<Kept<'_>> {
-    let mut out: Vec<Kept<'_>> = Vec::with_capacity(kept.len());
-    for item in kept {
-        let is_blank = matches!(&item, Kept::User(t) if t.trim().is_empty());
-        let prev_blank = matches!(out.last(), Some(Kept::User(t)) if t.trim().is_empty());
-        if is_blank && (prev_blank || out.is_empty()) {
-            continue;
-        }
-        out.push(item);
-    }
-    while matches!(out.last(), Some(Kept::User(t)) if t.trim().is_empty()) {
-        out.pop();
-    }
-    out
+    kept
+}
+
+/// Check whether `content` contains a managed marker on its own (trimmed) line.
+///
+/// Matches the exact line-level predicate used by [`remove_managed_lines`], so
+/// comments that merely mention the marker text as a substring are not treated
+/// as an existing managed block.
+fn has_managed_marker(content: &str) -> bool {
+    content.lines().any(|line| {
+        let trimmed = line.trim();
+        trimmed == MARKER_START || trimmed == MARKER_END
+    })
 }
 
 fn ensure_trailing_nl(s: &str) -> String {
@@ -300,16 +307,16 @@ fn ensure_trailing_nl(s: &str) -> String {
 /// Remove the managed block from `content`, leaving user content untouched.
 ///
 /// Same line-level discipline as [`splice_block`]: only lines Synapse wrote are
-/// removed, so content between two managed blocks survives.
+/// removed, so content between two managed blocks survives, and blank lines
+/// outside the markers are preserved verbatim (removing at most the single
+/// separator blank line that [`splice_block`] inserted before a trailing block).
 pub fn strip_block(content: &str) -> String {
     let (kept, had_marker) = remove_managed_lines(content);
     if !had_marker {
         return content.to_string();
     }
 
-    // `tidy` keeps a blank line that sat before the block, since the slot itself
-    // is not blank. Dropping it here keeps install → uninstall → install a
-    // round trip instead of accreting a blank line per cycle.
+    let trailing_slot = matches!(kept.last(), Some(Kept::BlockSlot));
     let mut user: Vec<&str> = kept
         .iter()
         .filter_map(|item| match item {
@@ -317,7 +324,11 @@ pub fn strip_block(content: &str) -> String {
             Kept::BlockSlot => None,
         })
         .collect();
-    while user.last().is_some_and(|l| l.trim().is_empty()) {
+    // `splice_block` inserts a single separator blank line before a newly
+    // appended block at EOF. Dropping at most that one blank line keeps
+    // install → uninstall → install lossless without disturbing user blank
+    // lines elsewhere in the file.
+    if trailing_slot && user.last().is_some_and(|l| l.trim().is_empty()) {
         user.pop();
     }
 
@@ -365,11 +376,93 @@ pub fn plan_rc(shell: Shell, home: &Path, completion_line: Option<&str>) -> io::
 
     Ok(if updated == existing {
         RcOutcome::Unchanged
-    } else if existing.contains(MARKER_START) || existing.contains(MARKER_END) {
+    } else if has_managed_marker(&existing) {
         RcOutcome::Updated
     } else {
         RcOutcome::Added
     })
+}
+
+/// Resolve the underlying target path for an rc file, following symlinks
+/// (including dangling symlink chains) so writing edits the target rather than
+/// replacing a dotfile symlink with a regular file.
+fn resolve_write_target(path: &Path) -> io::Result<PathBuf> {
+    match fs::canonicalize(path) {
+        Ok(real) => Ok(real),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let mut current = path.to_path_buf();
+            for _ in 0..40 {
+                match fs::symlink_metadata(&current) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        let link_target = fs::read_link(&current)?;
+                        current = if link_target.is_absolute() {
+                            link_target
+                        } else {
+                            current
+                                .parent()
+                                .unwrap_or_else(|| Path::new("."))
+                                .join(link_target)
+                        };
+                    }
+                    Ok(_) => return Ok(current),
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(current),
+                    Err(err) => return Err(err),
+                }
+            }
+            Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("too many levels of symbolic links: {}", path.display()),
+            ))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Atomically write `content` to `path`, following symlinks to edit the
+/// underlying target file and preserving existing file permissions.
+pub fn write_rc_preserving_target(path: &Path, content: &str) -> Result<(), String> {
+    let target = resolve_write_target(path)
+        .map_err(|e| format!("cannot resolve target for {}: {e}", path.display()))?;
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create directory {}: {e}", parent.display()))?;
+    }
+
+    #[cfg(unix)]
+    let existing_perms = fs::metadata(&target).ok().map(|m| m.permissions());
+
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = target.file_name().and_then(|n| n.to_str()).unwrap_or("rc");
+    let tmp = parent.join(format!(
+        ".{file_name}.synapse-tmp-{}-{}",
+        std::process::id(),
+        RC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed),
+    ));
+
+    let result: io::Result<()> = (|| {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if let Some(perms) = &existing_perms {
+            opts.mode(perms.mode());
+        }
+        let mut file = opts.open(&tmp)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        #[cfg(unix)]
+        if let Some(perms) = existing_perms {
+            fs::set_permissions(&tmp, perms)?;
+        }
+        fs::rename(&tmp, &target)?;
+        Ok(())
+    })();
+
+    if let Err(err) = result {
+        fs::remove_file(&tmp).ok();
+        return Err(format!("cannot write {}: {err}", target.display()));
+    }
+    Ok(())
 }
 
 /// Write the managed block into `shell`'s rc file under `home`.
@@ -397,17 +490,15 @@ pub fn configure_rc(
     // Any marker means a managed region already exists — including a malformed
     // one left by hand-editing, which splice_block repairs rather than appends
     // past. Must match plan_rc's classification exactly.
-    let had_block = existing.contains(MARKER_START) || existing.contains(MARKER_END);
+    let had_block = has_managed_marker(&existing);
     let updated = splice_block(&existing, &body);
 
     if updated == existing {
         return Ok(RcOutcome::Unchanged);
     }
 
-    // Atomic replace so a crash cannot truncate the user's rc file.
-    let tmp = rc.with_extension("synapse-tmp");
-    fs::write(&tmp, updated.as_bytes())?;
-    fs::rename(&tmp, &rc)?;
+    // Atomic replace through any symlink target, preserving file permissions.
+    write_rc_preserving_target(&rc, &updated).map_err(io::Error::other)?;
 
     Ok(if had_block {
         RcOutcome::Updated
@@ -1165,5 +1256,152 @@ mod tests {
     fn next_steps_handles_nothing_installed() {
         let msg = next_steps(&[], &[], None);
         assert!(msg.contains("Nothing was installed"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn configure_rc_preserves_symlink_target_and_0600_permissions() {
+        use std::os::unix::fs::symlink;
+
+        let home = tmpdir("symlink-mode");
+        let dotfiles = home.join("dotfiles");
+        fs::create_dir_all(&dotfiles).unwrap();
+        let target = dotfiles.join("bashrc");
+        fs::write(&target, "export PRIVATE_SETTING=1\n").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let rc = home.join(".bashrc");
+        symlink(&target, &rc).unwrap();
+
+        let outcome = configure_rc(Shell::Bash, &home, None).unwrap();
+        assert_eq!(outcome, RcOutcome::Added);
+
+        // Symlink must still be a symlink pointing to the dotfiles target.
+        assert!(
+            fs::symlink_metadata(&rc).unwrap().file_type().is_symlink(),
+            "configure_rc replaced symlink with regular file"
+        );
+        assert_eq!(fs::read_link(&rc).unwrap(), target);
+
+        // Target file must hold the updated content AND retain mode 0600.
+        let target_content = fs::read_to_string(&target).unwrap();
+        assert!(target_content.contains("export PRIVATE_SETTING=1"));
+        assert!(target_content.contains(MARKER_START));
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "configure_rc widened target rc permissions"
+        );
+
+        // Also test a regular 0600 file (non-symlink) preserves permissions.
+        let zshrc = home.join(".zshrc");
+        fs::write(&zshrc, "export ZSH_PRIVATE=1\n").unwrap();
+        fs::set_permissions(&zshrc, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            configure_rc(Shell::Zsh, &home, None).unwrap(),
+            RcOutcome::Added
+        );
+        assert_eq!(
+            fs::metadata(&zshrc).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "configure_rc widened regular rc permissions"
+        );
+
+        fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn user_consecutive_blank_lines_outside_markers_are_preserved() {
+        let original = "\n\n# header\n\n\nexport A=1\n\n\n\nexport B=2\n\n";
+
+        let installed = splice_block(original, "PATH=v1\n");
+        let updated = splice_block(&installed, "PATH=v2\n");
+        assert!(
+            updated.starts_with("\n\n# header\n\n\nexport A=1\n\n\n\nexport B=2\n\n"),
+            "user blank lines before markers were altered:\n{updated:?}"
+        );
+
+        // Lossless install -> uninstall -> install even with leading, internal,
+        // and trailing consecutive blank lines.
+        let uninstalled = strip_block(&updated);
+        assert_eq!(
+            uninstalled, original,
+            "strip_block did not restore original blank lines verbatim"
+        );
+        let reinstalled = splice_block(&uninstalled, "PATH=v2\n");
+        assert_eq!(updated, reinstalled);
+
+        // Blank lines both before and after an existing managed block stay intact.
+        let surrounded =
+            format!("\n# top\n\n\n{MARKER_START}\nold\n{MARKER_END}\n\n\n# bottom\n\n");
+        let replaced = splice_block(&surrounded, "new\n");
+        assert_eq!(
+            replaced,
+            format!("\n# top\n\n\n{MARKER_START}\nnew\n{MARKER_END}\n\n\n# bottom\n\n")
+        );
+    }
+
+    #[test]
+    fn fish_snippets_source_secrets_fish_and_guard_empty_synapse_profile() {
+        let body = managed_body(Shell::Fish, None);
+        assert!(
+            body.contains("$HOME/.config/synapse/secrets.fish"),
+            "fish snippet must source secrets.fish: {body}"
+        );
+        assert!(
+            body.contains("$XDG_CONFIG_HOME/synapse/secrets.fish"),
+            "fish snippet must source XDG secrets.fish: {body}"
+        );
+        assert!(
+            !body.contains("secrets.env"),
+            "fish snippet must not source POSIX secrets.env: {body}"
+        );
+        assert!(
+            body.contains("if set -q SYNAPSE_PROFILE; and test -n \"$SYNAPSE_PROFILE\""),
+            "fish path snippet must guard against empty SYNAPSE_PROFILE: {body}"
+        );
+    }
+
+    #[test]
+    fn marker_substring_inside_comment_is_not_misclassified() {
+        let home = tmpdir("marker-comment");
+        let rc = home.join(".bashrc");
+        let comment_only = format!(
+            "# Note: synapse manages blocks between {MARKER_START} and {MARKER_END}\nexport FOO=1\n"
+        );
+        fs::write(&rc, &comment_only).unwrap();
+
+        assert_eq!(
+            plan_rc(Shell::Bash, &home, None).unwrap(),
+            RcOutcome::Added,
+            "plan_rc misclassified marker substring inside a comment as Updated"
+        );
+        assert_eq!(
+            configure_rc(Shell::Bash, &home, None).unwrap(),
+            RcOutcome::Added,
+            "configure_rc misclassified marker substring inside a comment as Updated"
+        );
+
+        let content = fs::read_to_string(&rc).unwrap();
+        assert!(content.contains(&comment_only));
+        assert_eq!(
+            content
+                .lines()
+                .filter(|line| line.trim() == MARKER_START)
+                .count(),
+            1
+        );
+
+        // Once added, both plan_rc and configure_rc report Unchanged.
+        assert_eq!(
+            plan_rc(Shell::Bash, &home, None).unwrap(),
+            RcOutcome::Unchanged
+        );
+        assert_eq!(
+            configure_rc(Shell::Bash, &home, None).unwrap(),
+            RcOutcome::Unchanged
+        );
+
+        fs::remove_dir_all(&home).ok();
     }
 }

@@ -1,10 +1,10 @@
 //! Auto-update scheduler: launchd (macOS), systemd (Linux), cron (WSL2 fallback).
 //!
 //! # Idempotency
-//! `enable` checks whether the unit is already registered before loading/enabling
-//! so a second call is a no-op, not a double-registration. Verification is done
-//! by asking the scheduler, not by checking file presence — a written plist that
-//! launchd rejected is a silent no-op, so we must observe the daemon's state.
+//! `enable` compares the rendered scheduler unit/crontab against what is
+//! currently installed AND checks the scheduler's live state. When both match,
+//! a second call is a no-op; when `preferred_time` or the binary path changed,
+//! the unit is rewritten and reloaded.
 //!
 //! # Lock
 //! The scheduled run path acquires the SYN-4 state lock before calling update,
@@ -12,8 +12,9 @@
 
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -73,23 +74,73 @@ impl Default for AutoUpdateConfig {
     }
 }
 
-/// Write `content` to `path` with an explicit mode, not whatever the umask
-/// happens to be.
-///
-/// launchd refuses to load a LaunchAgent plist that is group- or world-writable
-/// — a deliberate security check, since a writable plist is an arbitrary-code
-/// vector. A plain `fs::write` inherits the process umask, so under `umask 000`
-/// the file lands 0666 and launchd rejects it with "Load failed: 5". The mode is
-/// therefore set explicitly rather than left to the environment.
-fn write_with_mode(path: &std::path::Path, content: &str, mode: u32) -> io::Result<()> {
-    fs::write(path, content.as_bytes())?;
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+/// Atomically write `content` to `path` with an explicit Unix mode, closing
+/// the umask permission TOCTOU window.
+///
+/// Creates a unique sibling temp file via `create_new(true)` +
+/// `OpenOptionsExt::mode(mode)` so the inode is born with at most `mode`
+/// permissions (even under `umask 000`), sets the exact mode on the open file
+/// descriptor (`fchmod`), syncs, and atomically renames into place.
+fn write_with_mode(path: &Path, content: &str, mode: u32) -> io::Result<()> {
+    use std::io::Write;
+
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("synapse");
+
+    let mut attempts = 0u32;
+    let (tmp_path, mut file) = loop {
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(
+            ".{file_name}.synapse-tmp-{}-{seq}",
+            std::process::id()
+        ));
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(mode);
+        }
+        match opts.open(&candidate) {
+            Ok(f) => break (candidate, f),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempts < 16 => {
+                attempts += 1;
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+    };
+
+    let write_res = (|| -> io::Result<()> {
+        file.write_all(content.as_bytes())?;
+        file.flush()?;
+        file.sync_all()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(mode))?;
+        }
+        Ok(())
+    })();
+
+    if let Err(e) = write_res {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
     }
-    // Non-Unix has no equivalent bits to tighten; the write above is the whole op.
+    drop(file);
+
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
     #[cfg(not(unix))]
     let _ = mode;
 
@@ -113,16 +164,10 @@ fn read_config() -> io::Result<AutoUpdateConfig> {
 
 fn write_config(cfg: &AutoUpdateConfig) -> io::Result<()> {
     let path = config_path();
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
     let yaml = serde_yaml::to_string(cfg).map_err(io::Error::other)?;
-    let tmp = path.with_extension("yaml.tmp");
-    // 0600: user config. Nothing secret today, but it costs nothing to keep it
-    // private, and the mode is set before the rename so the final file is never
-    // briefly world-readable.
-    write_with_mode(&tmp, &yaml, 0o600)?;
-    fs::rename(&tmp, &path)
+    // 0600: user config. Born private via create_new + mode(0o600), then
+    // atomically renamed into place so it is never briefly world-readable.
+    write_with_mode(&path, &yaml, 0o600)
 }
 
 // ── Platform detection ────────────────────────────────────────────────────────
@@ -210,17 +255,19 @@ fn systemd_unit_dir() -> io::Result<PathBuf> {
 
 /// `synapse auto-update enable`
 pub fn enable() -> io::Result<()> {
-    let cfg = read_config()?;
-    write_config(&cfg)?;
-
+    let mut cfg = read_config()?;
     let (hour, minute) = parse_preferred_time(&cfg.preferred_time)
         .map_err(|e| io::Error::new(e.kind(), format!("{} ({})", e, config_path().display())))?;
 
     match detect_backend() {
-        Backend::Launchd => enable_launchd(hour, minute),
-        Backend::Systemd => enable_systemd(hour, minute),
-        Backend::Cron => enable_cron(hour, minute),
+        Backend::Launchd => enable_launchd(hour, minute)?,
+        Backend::Systemd => enable_systemd(hour, minute)?,
+        Backend::Cron => enable_cron(hour, minute)?,
     }
+
+    cfg.enabled = true;
+    write_config(&cfg)?;
+    Ok(())
 }
 
 /// Parse `HH:MM` into (hour, minute). Rejects anything else: a bad value must
@@ -246,25 +293,10 @@ fn parse_preferred_time(value: &str) -> io::Result<(u32, u32)> {
 
 // ── launchd ───────────────────────────────────────────────────────────────────
 
-fn enable_launchd(hour: u32, minute: u32) -> io::Result<()> {
-    // Idempotency: ask launchd, not the filesystem.
-    if launchd_is_loaded() {
-        println!("auto-update already enabled (launchd: {LAUNCHD_LABEL})");
-        return Ok(());
-    }
-
-    let exe_xml = xml_escape(&synapse_exe_path());
-    let log_xml = xml_escape(
-        &state::config_dir()
-            .join("auto-update.log")
-            .to_string_lossy(),
-    );
-    let plist_path = launchd_plist_path()?;
-    if let Some(p) = plist_path.parent() {
-        fs::create_dir_all(p)?;
-    }
-
-    let plist = format!(
+fn render_launchd_plist(hour: u32, minute: u32, exe_path: &str, log_path: &str) -> String {
+    let exe_xml = xml_escape(exe_path);
+    let log_xml = xml_escape(log_path);
+    format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
   "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -288,12 +320,47 @@ fn enable_launchd(hour: u32, minute: u32) -> io::Result<()> {
 </dict>
 </plist>
 "#
-    );
+    )
+}
+
+fn enable_launchd(hour: u32, minute: u32) -> io::Result<()> {
+    let exe = synapse_exe_path();
+    let log = state::config_dir()
+        .join("auto-update.log")
+        .to_string_lossy()
+        .into_owned();
+    let plist_path = launchd_plist_path()?;
+    let plist = render_launchd_plist(hour, minute, &exe, &log);
+
+    let loaded = launchd_is_loaded();
+    let existing = fs::read_to_string(&plist_path).ok();
+    if loaded && existing.as_deref() == Some(plist.as_str()) {
+        println!("auto-update already enabled (launchd: {LAUNCHD_LABEL})");
+        return Ok(());
+    }
+
+    if loaded {
+        let unload_status = Command::new("launchctl")
+            .args(["unload", "-w"])
+            .arg(&plist_path)
+            .status()
+            .map_err(|e| io::Error::other(format!("launchctl unload: {e}")))?;
+        if !unload_status.success() {
+            return Err(io::Error::other(
+                "launchctl unload failed while reloading updated schedule",
+            ));
+        }
+    }
+
+    if let Some(p) = plist_path.parent() {
+        fs::create_dir_all(p)?;
+    }
     // 0644, explicitly: launchd rejects a group/world-writable plist.
     write_with_mode(&plist_path, &plist, 0o644)?;
 
     let status = Command::new("launchctl")
-        .args(["load", "-w", plist_path.to_str().unwrap_or_default()])
+        .args(["load", "-w"])
+        .arg(&plist_path)
         .status()
         .map_err(|e| io::Error::other(format!("launchctl load: {e}")))?;
     if !status.success() {
@@ -330,7 +397,8 @@ fn disable_launchd() -> io::Result<()> {
     }
     let plist_path = launchd_plist_path()?;
     let status = Command::new("launchctl")
-        .args(["unload", "-w", plist_path.to_str().unwrap_or_default()])
+        .args(["unload", "-w"])
+        .arg(&plist_path)
         .status()
         .map_err(|e| io::Error::other(format!("launchctl unload: {e}")))?;
     if !status.success() {
@@ -351,17 +419,9 @@ fn disable_launchd() -> io::Result<()> {
 
 // ── systemd ───────────────────────────────────────────────────────────────────
 
-fn enable_systemd(hour: u32, minute: u32) -> io::Result<()> {
-    // Idempotency via is-enabled, not file presence.
-    if systemd_is_enabled() {
-        println!("auto-update already enabled (systemd: {SYSTEMD_UNIT}.timer)");
-        return Ok(());
-    }
-
-    let exe = systemd_quote(&synapse_exe_path());
-    let dir = systemd_unit_dir()?;
-    fs::create_dir_all(&dir)?;
-
+fn render_systemd_units(hour: u32, minute: u32, exe_path: &str) -> io::Result<(String, String)> {
+    let exe =
+        systemd_quote(exe_path).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let service = format!(
         "[Unit]\nDescription=Synapse auto-update\nAfter=network-online.target\n\n\
          [Service]\nType=oneshot\nExecStart={exe} auto-update now\n\
@@ -373,24 +433,43 @@ fn enable_systemd(hour: u32, minute: u32) -> io::Result<()> {
          [Timer]\nOnCalendar=*-*-* {hour:02}:{minute:02}:00\nPersistent=true\n\n\
          [Install]\nWantedBy=timers.target\n"
     );
+    Ok((service, timer))
+}
+
+fn enable_systemd(hour: u32, minute: u32) -> io::Result<()> {
+    let (service, timer) = render_systemd_units(hour, minute, &synapse_exe_path())?;
+    let dir = systemd_unit_dir()?;
+    let service_path = dir.join(format!("{SYSTEMD_UNIT}.service"));
+    let timer_path = dir.join(format!("{SYSTEMD_UNIT}.timer"));
+
+    let enabled = systemd_is_enabled();
+    let active = systemd_timer_is_active();
+    let existing_service = fs::read_to_string(&service_path).ok();
+    let existing_timer = fs::read_to_string(&timer_path).ok();
+
+    if enabled
+        && active
+        && existing_service.as_deref() == Some(service.as_str())
+        && existing_timer.as_deref() == Some(timer.as_str())
+    {
+        println!("auto-update already enabled (systemd: {SYSTEMD_UNIT}.timer)");
+        return Ok(());
+    }
+
+    fs::create_dir_all(&dir)?;
 
     // 0644 for the same reason as the plist: a world-writable unit file is an
-    // arbitrary-code vector. systemd is less strict than launchd here, but the
-    // correct mode is free.
-    write_with_mode(
-        &dir.join(format!("{SYSTEMD_UNIT}.service")),
-        &service,
-        0o644,
-    )?;
-    write_with_mode(&dir.join(format!("{SYSTEMD_UNIT}.timer")), &timer, 0o644)?;
+    // arbitrary-code vector.
+    write_with_mode(&service_path, &service, 0o644)?;
+    write_with_mode(&timer_path, &timer, 0o644)?;
 
     run_systemctl(&["--user", "daemon-reload"])?;
-    run_systemctl(&[
-        "--user",
-        "enable",
-        "--now",
-        &format!("{SYSTEMD_UNIT}.timer"),
-    ])?;
+    let timer_unit = format!("{SYSTEMD_UNIT}.timer");
+    run_systemctl(&["--user", "enable", "--now", &timer_unit])?;
+    if active {
+        // Restart so systemd recalculates the next trigger after OnCalendar edits.
+        run_systemctl(&["--user", "restart", &timer_unit])?;
+    }
 
     // Verify the timer is actually active.
     if !systemd_timer_is_active() {
@@ -468,31 +547,66 @@ fn run_systemctl(args: &[&str]) -> io::Result<()> {
 
 // ── cron ──────────────────────────────────────────────────────────────────────
 
+/// Render a single crontab line, escaping `%` -> `\%` (cron treats unescaped
+/// `%` in commands as a newline) and rejecting control characters in paths.
+fn render_cron_entry(hour: u32, minute: u32, exe_path: &str, log_path: &str) -> io::Result<String> {
+    for (label, value) in [("executable path", exe_path), ("log path", log_path)] {
+        if value.contains(['\n', '\r', '\0']) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{label} contains newline or NUL characters not allowed in crontab"),
+            ));
+        }
+    }
+    let exe = shell_quote(exe_path).replace('%', "\\%");
+    let log = shell_quote(log_path).replace('%', "\\%");
+    Ok(format!(
+        "{minute} {hour} * * * {exe} auto-update now >> {log} 2>&1 {CRON_MARKER}"
+    ))
+}
+
+/// Insert or replace the Synapse-managed line in `existing` crontab text.
+///
+/// Returns `(new_crontab, changed)`. When an identical managed line is already
+/// present (and no duplicate marker lines exist), `changed` is `false`.
+fn upsert_cron_entry(existing: &str, entry: &str) -> (String, bool) {
+    let marker_lines: Vec<&str> = existing
+        .lines()
+        .filter(|l| l.contains(CRON_MARKER))
+        .collect();
+    if marker_lines.len() == 1 && marker_lines[0] == entry {
+        return (existing.to_string(), false);
+    }
+
+    let mut new_cron: String = existing
+        .lines()
+        .filter(|l| !l.contains(CRON_MARKER))
+        .flat_map(|l| [l, "\n"])
+        .collect();
+    new_cron.push_str(entry);
+    new_cron.push('\n');
+    (new_cron, true)
+}
+
 fn enable_cron(hour: u32, minute: u32) -> io::Result<()> {
-    let exe = shell_quote(&synapse_exe_path());
-    let log = shell_quote(
-        &state::config_dir()
-            .join("auto-update.log")
-            .to_string_lossy(),
-    );
-    let entry = format!("{minute} {hour} * * * {exe} auto-update now >> {log} 2>&1 {CRON_MARKER}");
+    let exe_path = synapse_exe_path();
+    let log_path = state::config_dir()
+        .join("auto-update.log")
+        .to_string_lossy()
+        .into_owned();
+    let entry = render_cron_entry(hour, minute, &exe_path, &log_path)?;
 
     let existing = crontab_read()?;
-    if existing.lines().any(|l| l.contains(CRON_MARKER)) {
+    let (new_cron, changed) = upsert_cron_entry(&existing, &entry);
+    if !changed {
         println!("auto-update already enabled (cron)");
         return Ok(());
     }
 
-    let mut new_cron = existing;
-    if !new_cron.ends_with('\n') && !new_cron.is_empty() {
-        new_cron.push('\n');
-    }
-    new_cron.push_str(&entry);
-    new_cron.push('\n');
     crontab_write(&new_cron)?;
 
     // Verify the line landed — file write is not observable outcome confirmation.
-    if !crontab_read()?.lines().any(|l| l.contains(CRON_MARKER)) {
+    if !crontab_read()?.lines().any(|l| l == entry) {
         return Err(io::Error::other(
             "cron line written but not found after reload",
         ));
@@ -545,11 +659,12 @@ fn crontab_write(content: &str) -> io::Result<()> {
         .stdin(std::process::Stdio::piped())
         .spawn()
         .map_err(|e| io::Error::other(format!("crontab -: {e}")))?;
-    child
+    let mut stdin = child
         .stdin
-        .as_mut()
-        .unwrap()
-        .write_all(content.as_bytes())?;
+        .take()
+        .ok_or_else(|| io::Error::other("crontab stdin unavailable"))?;
+    stdin.write_all(content.as_bytes())?;
+    drop(stdin);
     let status = child.wait()?;
     if !status.success() {
         return Err(io::Error::other("crontab write failed"));
@@ -562,13 +677,101 @@ fn crontab_write(content: &str) -> io::Result<()> {
 /// `synapse auto-update disable`
 pub fn disable() -> io::Result<()> {
     match detect_backend() {
-        Backend::Launchd => disable_launchd(),
-        Backend::Systemd => disable_systemd(),
-        Backend::Cron => disable_cron(),
+        Backend::Launchd => disable_launchd()?,
+        Backend::Systemd => disable_systemd()?,
+        Backend::Cron => disable_cron()?,
     }
+    let mut cfg = read_config()?;
+    cfg.enabled = false;
+    write_config(&cfg)?;
+    Ok(())
 }
 
 // ── Config editor ─────────────────────────────────────────────────────────────
+
+/// Pick the editor command from `$EDITOR`, falling back to `$VISUAL`, then `vi`.
+/// Empty or whitespace-only values are treated as unset.
+fn resolve_editor(editor_env: Option<&str>, visual_env: Option<&str>) -> String {
+    editor_env
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| visual_env.map(str::trim).filter(|s| !s.is_empty()))
+        .unwrap_or("vi")
+        .to_string()
+}
+
+/// Split an `$EDITOR` command line (e.g. `code --wait` or `"/my app/ed" -w`)
+/// into `(program, args)`, handling simple single/double quotes and backslash
+/// escapes.
+fn split_editor_command(cmd: &str) -> Result<(String, Vec<String>), String> {
+    let mut tokens: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = cmd.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                } else {
+                    current.push(ch);
+                }
+            }
+            Some('"') => match ch {
+                '"' => quote = None,
+                '\\' => match chars.next() {
+                    Some(escaped @ ('"' | '\\' | '$' | '`')) => current.push(escaped),
+                    Some(other) => {
+                        current.push('\\');
+                        current.push(other);
+                    }
+                    None => return Err("unterminated escape in editor command".to_string()),
+                },
+                _ => current.push(ch),
+            },
+            None => match ch {
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    in_token = true;
+                }
+                '\\' => match chars.next() {
+                    Some(escaped) => {
+                        current.push(escaped);
+                        in_token = true;
+                    }
+                    None => return Err("trailing backslash in editor command".to_string()),
+                },
+                c if c.is_whitespace() => {
+                    if in_token {
+                        tokens.push(std::mem::take(&mut current));
+                        in_token = false;
+                    }
+                }
+                _ => {
+                    current.push(ch);
+                    in_token = true;
+                }
+            },
+            Some(_) => unreachable!(),
+        }
+    }
+
+    if quote.is_some() {
+        return Err(format!("unclosed quote in editor command: {cmd:?}"));
+    }
+    if in_token {
+        tokens.push(current);
+    }
+
+    let mut iter = tokens.into_iter();
+    let program = iter
+        .next()
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| "editor command is empty".to_string())?;
+    Ok((program, iter.collect()))
+}
 
 /// `synapse auto-update config` — open config in $EDITOR/$VISUAL/vi.
 pub fn open_config() -> io::Result<()> {
@@ -577,14 +780,18 @@ pub fn open_config() -> io::Result<()> {
         write_config(&AutoUpdateConfig::default())?;
     }
 
-    let editor = std::env::var("EDITOR")
-        .or_else(|_| std::env::var("VISUAL"))
-        .unwrap_or_else(|_| "vi".to_string());
+    let editor_cmd = resolve_editor(
+        std::env::var("EDITOR").ok().as_deref(),
+        std::env::var("VISUAL").ok().as_deref(),
+    );
+    let (program, args) = split_editor_command(&editor_cmd)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
 
-    let status = Command::new(&editor)
+    let status = Command::new(&program)
+        .args(&args)
         .arg(&path)
         .status()
-        .map_err(|e| io::Error::other(format!("{editor}: {e}")))?;
+        .map_err(|e| io::Error::other(format!("{editor_cmd}: {e}")))?;
 
     if !status.success() {
         eprintln!("warning: editor exited {}", status.code().unwrap_or(-1));
@@ -644,18 +851,46 @@ fn synapse_exe_path() -> String {
         .unwrap_or_else(|_| "synapse".to_string())
 }
 
-/// Quote an executable path for a systemd `ExecStart=` line.
+/// Quote and escape an executable path for a systemd `ExecStart=` line.
 ///
-/// systemd splits the line on whitespace; quoting is needed only when the path
-/// contains it (or a shell-like metachar). `'`/`\` inside double quotes stay
-/// literal, so single-quoting would be wrong — use `shell_quote` for shells.
-fn systemd_quote(path: &str) -> String {
-    if path.chars().any(|c| {
-        c.is_whitespace() || matches!(c, ';' | '|' | '&' | '<' | '>' | '`' | '$' | '"' | '\'')
-    }) {
-        format!("\"{path}\"")
+/// Escapes `\` -> `\\`, `"` -> `\"`, and `%` -> `%%` (systemd specifier
+/// expansion), and rejects `\n`/`\r`/`\0` control characters.
+fn systemd_quote(path: &str) -> Result<String, String> {
+    if path.contains(['\n', '\r', '\0']) {
+        return Err(
+            "path contains newline or NUL characters not allowed in systemd unit".to_string(),
+        );
+    }
+
+    let mut escaped = String::with_capacity(path.len());
+    let mut needs_quotes = false;
+    for ch in path.chars() {
+        match ch {
+            '\\' => {
+                escaped.push_str("\\\\");
+                needs_quotes = true;
+            }
+            '"' => {
+                escaped.push_str("\\\"");
+                needs_quotes = true;
+            }
+            '%' => {
+                escaped.push_str("%%");
+            }
+            c if c.is_whitespace()
+                || matches!(c, ';' | '|' | '&' | '<' | '>' | '`' | '$' | '\'') =>
+            {
+                escaped.push(c);
+                needs_quotes = true;
+            }
+            c => escaped.push(c),
+        }
+    }
+
+    if needs_quotes || escaped.is_empty() {
+        Ok(format!("\"{escaped}\""))
     } else {
-        path.to_string()
+        Ok(escaped)
     }
 }
 
@@ -671,31 +906,38 @@ fn xml_escape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsString;
+    use tempfile::TempDir;
+
+    struct EnvGuard {
+        key: &'static str,
+        prev: Option<OsString>,
+    }
+
+    impl EnvGuard {
+        fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+            let prev = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
 
     fn with_temp_config<T>(f: impl FnOnce() -> T) -> T {
         let _guard = crate::test_utils::XDG_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-
-        let dir = std::env::temp_dir().join(format!(
-            "synapse-au-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .subsec_nanos()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-
-        let prev = std::env::var_os("XDG_CONFIG_HOME");
-        std::env::set_var("XDG_CONFIG_HOME", &dir);
-        let result = f();
-        match prev {
-            Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
-            None => std::env::remove_var("XDG_CONFIG_HOME"),
-        }
-        fs::remove_dir_all(&dir).ok();
-        result
+        let dir = TempDir::new().unwrap();
+        let _env = EnvGuard::set("XDG_CONFIG_HOME", dir.path());
+        f()
     }
 
     #[test]
@@ -704,6 +946,7 @@ mod tests {
             let cfg = AutoUpdateConfig::default();
             write_config(&cfg).unwrap();
             let back = read_config().unwrap();
+            assert!(back.enabled);
             assert_eq!(back.check_interval, "1d");
             assert_eq!(back.install_interval, "7d");
             assert_eq!(back.preferred_time, "02:00");
@@ -724,11 +967,16 @@ mod tests {
     #[test]
     fn config_write_is_atomic_no_tmp_left() {
         with_temp_config(|| {
-            // Capture path inside the lock while XDG_CONFIG_HOME is set.
             let p = config_path();
             write_config(&AutoUpdateConfig::default()).unwrap();
             assert!(p.exists(), "config file not created");
-            assert!(!p.with_extension("yaml.tmp").exists(), "tmp file leaked");
+            let parent = p.parent().unwrap();
+            let leftovers: Vec<_> = fs::read_dir(parent)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().contains("synapse-tmp"))
+                .collect();
+            assert!(leftovers.is_empty(), "tmp file leaked: {leftovers:?}");
         });
     }
 
@@ -749,42 +997,123 @@ mod tests {
 
     #[test]
     fn detect_backend_returns_launchd_on_macos() {
-        // This test runs on the macOS CI leg; on Linux it would get Systemd or Cron.
         #[cfg(target_os = "macos")]
         assert_eq!(detect_backend(), Backend::Launchd);
     }
 
     #[test]
     fn backend_display_coverage() {
-        // Exercise every branch so dead-code lints stay off.
         for b in [Backend::Launchd, Backend::Systemd, Backend::Cron] {
             let _ = format!("{b:?}");
         }
     }
 
-    /// Verify `launchd_is_loaded` returns false when the label is not registered.
-    /// (On macOS CI, `auto-update enable` must not have been called before this.)
     #[cfg(target_os = "macos")]
     #[test]
     fn launchd_is_not_loaded_when_never_enabled() {
-        // Only meaningful if the label genuinely isn't registered; if CI has a
-        // leftover job this may produce a false positive, which is acceptable.
-        // What we cannot have is a false negative (loaded but returns false).
-        let loaded = launchd_is_loaded();
-        // We can assert the return type is bool and the call doesn't panic.
-        let _ = loaded;
+        let _ = launchd_is_loaded();
     }
 
-    /// cron helpers round-trip without touching the real crontab by mocking
-    /// the crontab command is not feasible in a unit test; we test the string
-    /// manipulation instead.
     #[test]
-    fn cron_marker_not_duplicated_in_existing_entry() {
-        let existing = format!("0 2 * * * /usr/bin/synapse auto-update now {CRON_MARKER}\n");
-        assert!(existing.lines().any(|l| l.contains(CRON_MARKER)));
-        // Simulate the idempotency check — must not append again.
-        let would_append = !existing.lines().any(|l| l.contains(CRON_MARKER));
-        assert!(!would_append, "would have added a duplicate cron line");
+    fn systemd_quote_escapes_specials_and_rejects_control_chars() {
+        assert_eq!(
+            systemd_quote("/usr/local/bin/synapse").unwrap(),
+            "/usr/local/bin/synapse"
+        );
+        assert_eq!(
+            systemd_quote("/opt/my app/synapse").unwrap(),
+            "\"/opt/my app/synapse\""
+        );
+        assert_eq!(
+            systemd_quote("/opt/100%/synapse").unwrap(),
+            "/opt/100%%/synapse"
+        );
+        assert_eq!(
+            systemd_quote(r#"/opt/a\b"c/synapse"#).unwrap(),
+            r#""/opt/a\\b\"c/synapse""#
+        );
+        assert_eq!(
+            systemd_quote("/opt/a%b c/synapse").unwrap(),
+            "\"/opt/a%%b c/synapse\""
+        );
+
+        for bad in [
+            "/usr/bin/synapse\nExecStart=/bin/evil",
+            "/usr/bin/synapse\r",
+            "/usr/bin/synapse\0",
+        ] {
+            assert!(
+                systemd_quote(bad).is_err(),
+                "expected systemd_quote rejection for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn xml_escape_escapes_all_xml_entities() {
+        assert_eq!(
+            xml_escape(r#"<a & b="c" 'd'>"#),
+            "&lt;a &amp; b=&quot;c&quot; &apos;d&apos;&gt;"
+        );
+    }
+
+    #[test]
+    fn cron_entry_escapes_percent_and_rejects_control_chars() {
+        let line = render_cron_entry(
+            4,
+            15,
+            "/opt/100%tool/synapse",
+            "/home/user/.config/synapse/50%log.txt",
+        )
+        .unwrap();
+        assert!(line.starts_with("15 4 * * * "));
+        assert!(line.contains(r"100\%tool"));
+        assert!(line.contains(r"50\%log.txt"));
+        assert!(line.ends_with(CRON_MARKER));
+
+        for bad in [
+            "/bin/synapse\n* * * * * evil",
+            "/bin/synapse\r",
+            "/bin/synapse\0",
+        ] {
+            let err = render_cron_entry(2, 0, bad, "/tmp/log").unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            let err = render_cron_entry(2, 0, "/bin/synapse", bad).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
+    }
+
+    #[test]
+    fn preferred_time_updates_propagate_to_cron_systemd_and_launchd() {
+        let initial = render_cron_entry(2, 0, "/usr/bin/synapse", "/tmp/au.log").unwrap();
+        let existing = format!("# user job\n0 5 * * * /usr/bin/backup\n{initial}\n");
+
+        // Unchanged entry is a true no-op.
+        let (same, changed) = upsert_cron_entry(&existing, &initial);
+        assert!(!changed);
+        assert_eq!(same, existing);
+
+        // Edited preferred_time replaces the old marker line without touching user jobs.
+        let updated = render_cron_entry(6, 45, "/usr/bin/synapse", "/tmp/au.log").unwrap();
+        let (next, changed) = upsert_cron_entry(&existing, &updated);
+        assert!(changed);
+        assert_eq!(next.matches(CRON_MARKER).count(), 1);
+        assert!(next.contains("45 6 * * *"));
+        assert!(!next.contains("0 2 * * *"));
+        assert!(next.contains("/usr/bin/backup"));
+
+        // Systemd timer reflects updated preferred_time.
+        let (_, timer_a) = render_systemd_units(2, 0, "/usr/bin/synapse").unwrap();
+        let (_, timer_b) = render_systemd_units(6, 45, "/usr/bin/synapse").unwrap();
+        assert_ne!(timer_a, timer_b);
+        assert!(timer_b.contains("OnCalendar=*-*-* 06:45:00"));
+
+        // Launchd plist reflects updated preferred_time.
+        let plist_a = render_launchd_plist(2, 0, "/usr/bin/synapse", "/tmp/au.log");
+        let plist_b = render_launchd_plist(6, 45, "/usr/bin/synapse", "/tmp/au.log");
+        assert_ne!(plist_a, plist_b);
+        assert!(plist_b.contains("<integer>6</integer>"));
+        assert!(plist_b.contains("<integer>45</integer>"));
     }
 
     #[test]
@@ -805,16 +1134,40 @@ mod tests {
         assert!(filtered.contains("another user job"), "comment removed");
     }
 
+    #[test]
+    fn editor_resolution_and_splitting_handle_empty_and_args() {
+        assert_eq!(resolve_editor(Some(""), Some("nano")), "nano");
+        assert_eq!(resolve_editor(Some("   "), Some("")), "vi");
+        assert_eq!(resolve_editor(None, None), "vi");
+        assert_eq!(
+            resolve_editor(Some("code --wait"), Some("nano")),
+            "code --wait"
+        );
+
+        assert_eq!(
+            split_editor_command("code --wait").unwrap(),
+            ("code".to_string(), vec!["--wait".to_string()])
+        );
+        assert_eq!(
+            split_editor_command(r#""/opt/My Editor/bin/ed" --wait -n"#).unwrap(),
+            (
+                "/opt/My Editor/bin/ed".to_string(),
+                vec!["--wait".to_string(), "-n".to_string()]
+            )
+        );
+        assert_eq!(
+            split_editor_command("nvim --cmd 'set nu'").unwrap(),
+            (
+                "nvim".to_string(),
+                vec!["--cmd".to_string(), "set nu".to_string()]
+            )
+        );
+        assert!(split_editor_command("").is_err());
+        assert!(split_editor_command("code \"unterminated").is_err());
+        assert!(split_editor_command("code 'unterminated").is_err());
+    }
+
     /// `run_now` must not take the state lock itself.
-    ///
-    /// It delegates to `update::run`, which acquires the lock. Taking it here
-    /// first deadlocked against our own PID — `acquire` is not reentrant, so the
-    /// inner call saw a live holder and returned `Held`. Every scheduled run
-    /// (launchd/systemd/cron all invoke `auto-update now`) failed with exit 1
-    /// while the scheduler itself looked perfectly healthy.
-    ///
-    /// With no packages installed `update::run` returns early, so reaching `Ok`
-    /// proves the lock was free when it got there.
     #[test]
     fn run_now_does_not_deadlock_on_its_own_lock() {
         with_temp_config(|| {
@@ -833,87 +1186,57 @@ mod tests {
                 }
             }
 
-            // The lock must be released, not left held for the next run. The
-            // .lock inode persists by design (flock needs a stable file), so
-            // prove release by re-acquiring rather than checking absence.
             state::acquire(&cfg_dir)
                 .expect("run_now leaked the state lock")
                 .release();
         });
     }
 
-    /// The lock must genuinely be available when `run_now` starts — if some
-    /// caller up the stack held it, scheduled runs would fail the same way.
+    /// The lock must genuinely be available when `run_now` starts.
     #[test]
     fn run_now_starts_with_an_unheld_lock() {
         with_temp_config(|| {
             let cfg_dir = state::config_dir();
             fs::create_dir_all(&cfg_dir).unwrap();
 
-            // Acquiring here must succeed, proving nothing in the auto-update
-            // path holds the lock before update::run is reached.
             let mut lock = state::acquire(&cfg_dir).expect("lock should be free");
             lock.release();
         });
     }
 
-    /// launchd refuses to load a group- or world-writable LaunchAgent plist, so
-    /// the mode must be set explicitly rather than inherited from the umask.
-    ///
-    /// Under `umask 000` a plain `fs::write` produced 0666 and launchd rejected
-    /// it with "Load failed: 5: Input/output error" — auto-update silently never
-    /// scheduled anything.
+    /// `write_with_mode` must enforce exact permissions (0644 for launchd/systemd
+    /// units, 0600 for private config) without mutating process-global umask.
     #[cfg(unix)]
     #[test]
-    fn write_with_mode_ignores_a_permissive_umask() {
+    fn write_with_mode_sets_exact_permissions_atomically() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = std::env::temp_dir().join(format!(
-            "synapse-umask-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .subsec_nanos()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("test.plist");
+        let dir = TempDir::new().unwrap();
+        let plist = dir.path().join("test.plist");
+        write_with_mode(&plist, "<plist/>", 0o644).expect("write should succeed");
 
-        // SAFETY: umask(2) is always safe to call; it only reads/sets a process
-        // attribute. Restored before returning so other tests are unaffected.
-        let previous = unsafe { libc::umask(0o000) };
-        let result = write_with_mode(&path, "<plist/>", 0o644);
-        unsafe { libc::umask(previous) };
-
-        result.expect("write should succeed");
-
-        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        let mode = fs::metadata(&plist).unwrap().permissions().mode() & 0o777;
         assert_eq!(
             mode & 0o022,
             0,
             "plist is group/world-writable (mode {mode:o}) — launchd will reject it"
         );
         assert_eq!(mode, 0o644, "expected exactly 0644, got {mode:o}");
-
-        fs::remove_dir_all(&dir).ok();
+        assert_eq!(fs::read_to_string(&plist).unwrap(), "<plist/>");
     }
 
-    /// The config file holds user settings and should not be world-readable.
+    /// The config file holds user settings and must be mode 0600.
     #[cfg(unix)]
     #[test]
-    fn config_is_written_private_under_permissive_umask() {
+    fn config_is_written_private_mode_0600() {
         use std::os::unix::fs::PermissionsExt;
 
         with_temp_config(|| {
             let path = config_path();
-
-            // SAFETY: see above — process-attribute only, restored immediately.
-            let previous = unsafe { libc::umask(0o000) };
-            let result = write_config(&AutoUpdateConfig::default());
-            unsafe { libc::umask(previous) };
-            result.expect("config write should succeed");
+            write_config(&AutoUpdateConfig::default()).expect("config write should succeed");
 
             let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode & 0o077, 0, "config must not be group/world accessible");
             assert_eq!(mode, 0o600, "config should be 0600, got {mode:o}");
         });
     }

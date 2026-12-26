@@ -50,15 +50,15 @@ pub enum NixStatus {
 /// older than our floor. Tokens inside parentheses are therefore skipped, and the
 /// Nix version is the final bare version token.
 pub fn parse_version(output: &str) -> Option<Version> {
-    let mut depth = 0i32;
+    let mut depth = 0usize;
     let mut candidate: Option<&str> = None;
 
     for token in output.split_whitespace() {
         // Track parenthesis nesting across tokens; a token may open and close.
-        let opens = token.matches('(').count() as i32;
-        let closes = token.matches(')').count() as i32;
+        let opens = token.matches('(').count();
+        let closes = token.matches(')').count();
         let inside = depth > 0 || opens > 0;
-        depth += opens - closes;
+        depth = depth.saturating_add(opens).saturating_sub(closes);
 
         if inside {
             continue;
@@ -111,31 +111,42 @@ const NIX_CANDIDATES: &[&str] = &[
     "/usr/local/bin/nix",
 ];
 
-/// Absolute path to a runnable `nix`, or `None` if there is none.
+fn first_executable_candidate(candidates: &[std::path::PathBuf]) -> Option<String> {
+    candidates
+        .iter()
+        .find(|p| crate::state::is_executable_file(p))
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+/// Path to a runnable `nix` binary, or `None` if none is found.
 ///
-/// Prefers `PATH` (respects a user's chosen install), then falls back to the
-/// standard absolute locations so scheduler-invoked runs behave identically.
+/// Prefers `PATH` (respects a user's chosen install), returning its resolved
+/// absolute path when found on `PATH` (falling back to `"nix"` if `nix --version`
+/// succeeded without a matching `PATH` entry). Otherwise falls back to
+/// `~/.nix-profile/bin/nix` and the standard absolute install locations so
+/// scheduler-invoked runs behave identically.
 pub fn resolve_bin() -> Option<String> {
     if Command::new("nix")
         .arg("--version")
         .output()
         .is_ok_and(|o| o.status.success())
     {
-        return Some("nix".to_string());
+        return Some(
+            crate::state::find_in_path("nix")
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "nix".to_string()),
+        );
     }
 
+    let mut candidates = Vec::with_capacity(NIX_CANDIDATES.len() + 1);
     // The single-user installer puts nix under ~/.nix-profile, which no
     // absolute candidate covers and scheduler PATHs won't have.
-    if let Some(path) = crate::state::home_dir().map(|h| h.join(".nix-profile/bin/nix")) {
-        if path.is_file() {
-            return Some(path.to_string_lossy().into_owned());
-        }
+    if let Some(home) = crate::state::home_dir() {
+        candidates.push(home.join(".nix-profile/bin/nix"));
     }
+    candidates.extend(NIX_CANDIDATES.iter().map(std::path::PathBuf::from));
 
-    NIX_CANDIDATES
-        .iter()
-        .find(|p| std::path::Path::new(p).is_file())
-        .map(|p| (*p).to_string())
+    first_executable_candidate(&candidates)
 }
 
 /// Look for a usable Nix, on `PATH` or in a standard install location.
@@ -316,5 +327,53 @@ mod tests {
             missing.contains("install.determinate.systems"),
             "should say how to install"
         );
+    }
+
+    #[test]
+    fn parse_version_clamps_unmatched_closing_parentheses() {
+        // An unmatched `)` before a parenthesized product banner must not push
+        // nesting depth negative and leak the product version out as the Nix version.
+        assert_eq!(parse_version("nix ) (Determinate Nix 3.21.9)"), None);
+        assert_eq!(
+            parse_version("nix ) (Determinate Nix 3.21.9) 2.34.8"),
+            Some(Version {
+                major: 2,
+                minor: 34
+            })
+        );
+        assert_eq!(
+            parse_version("nix )) 2.28.4"),
+            Some(Version {
+                major: 2,
+                minor: 28
+            })
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_bin_candidate_skips_non_executable_and_selects_executable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::Builder::new()
+            .prefix("synapse-nix-candidates-")
+            .tempdir()
+            .unwrap();
+        let missing = dir.path().join("missing-nix");
+        let directory = dir.path().join("dir-nix");
+        let non_exec = dir.path().join("non-exec-nix");
+        let executable = dir.path().join("exec-nix");
+
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::write(&non_exec, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::write(&executable, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let selected =
+            first_executable_candidate(&[missing, directory, non_exec.clone(), executable.clone()]);
+        assert_eq!(selected, Some(executable.to_string_lossy().into_owned()));
+
+        assert_eq!(first_executable_candidate(&[non_exec]), None);
     }
 }

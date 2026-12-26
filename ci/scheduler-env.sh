@@ -28,6 +28,8 @@ fi
 
 # Absolute, so the `cd /` invocations below still find it.
 SYNAPSE="$(cd "$(dirname "$SYNAPSE")" && pwd)/$(basename "$SYNAPSE")"
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+FLAKE_DIR="${SYNAPSE_FLAKE_DIR:-$REPO_ROOT}"
 
 # The PATH a scheduler actually provides. Deliberately does NOT include the Nix
 # profile bin directory.
@@ -58,7 +60,23 @@ echo "  ok    nix exists outside the minimal PATH"
 # ── Harness ─────────────────────────────────────────────────────────────────
 
 WORK="$(mktemp -d)"
-trap 'rm -rf "$WORK"' EXIT
+STASH=''
+EXPECTED_YAML=''
+NEED_RESTORE=0
+cleanup() {
+    if [ "$NEED_RESTORE" -eq 1 ] && [ -n "$EXPECTED_YAML" ]; then
+        if [ -n "$STASH" ]; then
+            mkdir -p "$(dirname "$EXPECTED_YAML")"
+            cp "$STASH" "$EXPECTED_YAML"
+            rm -f "$STASH"
+        else
+            rm -f "$EXPECTED_YAML"
+        fi
+        NEED_RESTORE=0
+    fi
+    rm -rf "$WORK"
+}
+trap cleanup EXIT
 
 # run_minimal <label> <expect-exit> <args...>
 run_minimal() {
@@ -70,6 +88,7 @@ run_minimal() {
         HOME="$HOME" \
         XDG_CONFIG_HOME="$WORK/config" \
         SYNAPSE_PROFILE="$WORK/profile" \
+        SYNAPSE_FLAKE_DIR="$FLAKE_DIR" \
         "$SYNAPSE" "$@" 2>&1)"
     rc=$?
 
@@ -81,6 +100,7 @@ run_minimal() {
         HOME="$HOME" \
         XDG_CONFIG_HOME="$WORK/config" \
         SYNAPSE_PROFILE="$WORK/profile" \
+        SYNAPSE_FLAKE_DIR="$FLAKE_DIR" \
         "$SYNAPSE" "$@" 2>&1)"
     rc_root=$?
 
@@ -204,6 +224,7 @@ else
 
     # Move any pre-existing config aside so we observe only what this run writes.
     STASH=''
+    NEED_RESTORE=1
     if [ -e "$EXPECTED_YAML" ]; then
         STASH="$(mktemp)"
         cp "$EXPECTED_YAML" "$STASH"
@@ -235,7 +256,11 @@ else
         # Show where it actually went, if anywhere.
         actual="$(find /tmp "$PASSWD_HOME" / -maxdepth 6 -name 'auto-update.yaml' \
             2>/dev/null | head -5 || true)"
-        [ -n "$actual" ] && note "  Found at: $actual" || note "  Not found anywhere"
+        if [ -n "$actual" ]; then
+            note "  Found at: $actual"
+        else
+            note "  Not found anywhere"
+        fi
         fail=1
     fi
 
@@ -250,12 +275,16 @@ else
         fi
     done
 
-    # Restore whatever was there before.
+    # Restore whatever was there before, or remove what this run created so
+    # persistent self-hosted runners do not accumulate leaked config state.
     if [ -n "$STASH" ]; then
         mkdir -p "$(dirname "$EXPECTED_YAML")"
         cp "$STASH" "$EXPECTED_YAML"
         rm -f "$STASH"
+    else
+        rm -f "$EXPECTED_YAML"
     fi
+    NEED_RESTORE=0
 fi
 
 if [ "$fail" -ne 0 ]; then

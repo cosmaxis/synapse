@@ -3,10 +3,10 @@
 //! Every write is atomic: a temp file next to the target is written then
 //! renamed into place, so a crash mid-write never corrupts the state file.
 //!
-//! Concurrent access is guarded by a PID lock file at
-//! `~/.config/synapse/.lock`. The lock stores only the owning PID; on
-//! acquisition we check whether that PID is still running and clear a stale
-//! lock automatically.
+//! Concurrent access is guarded by an exclusive `flock` on the stable inode at
+//! `~/.config/synapse/.lock`. The kernel releases the lock automatically when
+//! the owning process exits or crashes, so the file is never unlinked; the PID
+//! written inside is diagnostics only.
 
 use std::collections::HashMap;
 use std::fs;
@@ -142,83 +142,212 @@ fn now_secs() -> u64 {
 
 // ── Config directory ──────────────────────────────────────────────────────────
 
+/// Resolve the Synapse config directory, `~/.config/synapse`.
+///
+/// Respects an absolute `XDG_CONFIG_HOME`, then an absolute `HOME`, then the
+/// passwd database. Relative paths are ignored so a scheduler running with
+/// `PWD=/` can never resolve state against the working directory.
+pub fn try_config_dir() -> Result<PathBuf, String> {
+    try_dirs_from(
+        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+        passwd_home,
+    )
+    .map(|d| d.join("synapse"))
+}
+
 /// Path to the Synapse config directory, `~/.config/synapse`.
+///
+/// Panics if no absolute config or home directory can be resolved from
+/// `XDG_CONFIG_HOME`, `HOME`, or the passwd database. Prefer [`try_config_dir`]
+/// when the caller can propagate an error.
 pub fn config_dir() -> PathBuf {
-    dirs_from_env().join("synapse")
+    try_config_dir().unwrap_or_else(|e| panic!("{e}"))
 }
 
 /// The current user's home directory.
 ///
-/// Prefers `HOME`, then the passwd database. Returns `None` only when neither is
-/// available, so callers can report that rather than building a relative path
-/// like `Library/LaunchAgents` that resolves against whatever the CWD happens to
-/// be — under launchd, `/`.
+/// Prefers an absolute `HOME`, then the passwd database. Returns `None` only
+/// when neither is available, so callers can report that rather than building a
+/// relative path like `Library/LaunchAgents` that resolves against whatever the
+/// CWD happens to be — under launchd, `/`.
 pub fn home_dir() -> Option<PathBuf> {
-    if let Ok(home) = std::env::var("HOME") {
+    if let Some(home) = std::env::var_os("HOME") {
         if !home.is_empty() {
-            return Some(PathBuf::from(home));
+            let path = PathBuf::from(home);
+            if path.is_absolute() {
+                return Some(path);
+            }
         }
     }
-    passwd_home()
+    passwd_home().filter(|p| p.is_absolute())
 }
 
-/// Resolve `~/.config` from the environment. Respects `XDG_CONFIG_HOME`.
+/// Resolve `~/.config` from candidate environment values and a passwd fallback.
 ///
-/// Falls back to the real passwd home when `HOME` is unset — some schedulers and
-/// `su`-style invocations drop it. Writing to `/tmp` instead would silently put
-/// installed-package state somewhere world-writable that vanishes on reboot, so
-/// the passwd database is consulted before giving up.
-fn dirs_from_env() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+/// Per the XDG Base Directory Specification, a relative `XDG_CONFIG_HOME` is
+/// invalid and must be ignored. Writing to `/tmp` or a relative `.config`
+/// instead would silently place state somewhere tamperable or CWD-dependent, so
+/// failing explicitly is preferred when no absolute base directory exists.
+fn try_dirs_from(
+    xdg: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+    passwd: impl FnOnce() -> Option<PathBuf>,
+) -> Result<PathBuf, String> {
+    if let Some(xdg) = xdg {
         if !xdg.is_empty() {
-            return PathBuf::from(xdg);
+            let path = PathBuf::from(xdg);
+            if path.is_absolute() {
+                return Ok(path);
+            }
         }
     }
 
-    if let Ok(home) = std::env::var("HOME") {
+    if let Some(home) = home {
         if !home.is_empty() {
-            return PathBuf::from(home).join(".config");
+            let path = PathBuf::from(home);
+            if path.is_absolute() {
+                return Ok(path.join(".config"));
+            }
         }
     }
 
-    // HOME unset or empty — consult the passwd database so we never fabricate a
-    // relative path that resolves against the CWD (under launchd that is /).
-    if let Some(home) = passwd_home() {
-        return home.join(".config");
+    // HOME unset, empty, or relative — consult the passwd database so we never
+    // fabricate a relative path that resolves against the CWD (under launchd that is /).
+    if let Some(home) = passwd() {
+        if home.is_absolute() {
+            return Ok(home.join(".config"));
+        }
     }
 
-    // Last resort: relative path keeps failure local and visible.
-    PathBuf::from(".config")
+    Err(
+        "cannot resolve Synapse config directory: XDG_CONFIG_HOME and HOME are unset or relative, and passwd lookup failed"
+            .to_string(),
+    )
 }
 
 /// The current user's home directory according to the passwd database.
+///
+/// Uses thread-safe `getpwuid_r` rather than `getpwuid` (which returns a
+/// pointer to a shared static buffer and is MT-Unsafe).
 #[cfg(unix)]
 fn passwd_home() -> Option<PathBuf> {
-    use std::ffi::CStr;
+    use std::ffi::{CStr, OsStr};
+    use std::mem::MaybeUninit;
+    use std::os::unix::ffi::OsStrExt;
+    use std::ptr;
 
-    // SAFETY: getpwuid returns a pointer into a static buffer owned by libc, or
-    // null. We only read it, and copy the string out before returning, so the
-    // borrow does not outlive the call.
-    unsafe {
-        let pw = libc::getpwuid(libc::getuid());
-        if pw.is_null() {
-            return None;
+    const DEFAULT_BUF_SIZE: usize = 16_384;
+    const MAX_BUF_SIZE: usize = 1024 * 1024;
+
+    // SAFETY: sysconf with _SC_GETPW_R_SIZE_MAX is safe and returns -1 if indeterminate.
+    let initial_size = unsafe { libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX) };
+    let mut buf_size = if initial_size > 0 {
+        (initial_size as usize).min(MAX_BUF_SIZE)
+    } else {
+        DEFAULT_BUF_SIZE
+    };
+
+    // SAFETY: getuid() has no preconditions and cannot fail.
+    let uid = unsafe { libc::getuid() };
+    let mut pwd = MaybeUninit::<libc::passwd>::uninit();
+    let mut result: *mut libc::passwd = ptr::null_mut();
+
+    loop {
+        let mut buf = vec![0u8; buf_size];
+        // SAFETY: `pwd` and `result` are valid writable pointers; `buf` is valid
+        // for `buf.len()` bytes and remains live until `pw_dir` is copied out.
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid,
+                pwd.as_mut_ptr(),
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+                &mut result,
+            )
+        };
+
+        if rc == 0 {
+            if result.is_null() {
+                return None;
+            }
+            // SAFETY: rc == 0 and result is non-null, so `*result` is initialized
+            // and any non-null string pointers reference `buf`, which is still live.
+            let dir = unsafe { (*result).pw_dir };
+            if dir.is_null() {
+                return None;
+            }
+            let bytes = unsafe { CStr::from_ptr(dir).to_bytes() };
+            if bytes.is_empty() {
+                return None;
+            }
+            let path = PathBuf::from(OsStr::from_bytes(bytes));
+            return path.is_absolute().then_some(path);
         }
-        let dir = (*pw).pw_dir;
-        if dir.is_null() {
-            return None;
+
+        if rc == libc::ERANGE && buf_size < MAX_BUF_SIZE {
+            buf_size = buf_size.saturating_mul(2).min(MAX_BUF_SIZE);
+            continue;
         }
-        let bytes = CStr::from_ptr(dir).to_bytes();
-        if bytes.is_empty() {
-            return None;
-        }
-        Some(PathBuf::from(String::from_utf8_lossy(bytes).into_owned()))
+
+        return None;
     }
 }
 
 #[cfg(not(unix))]
 fn passwd_home() -> Option<PathBuf> {
-    std::env::var_os("USERPROFILE").map(PathBuf::from)
+    std::env::var_os("USERPROFILE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+}
+
+// ── Executable lookup ─────────────────────────────────────────────────────────
+
+/// Return whether `path` resolves to an existing regular file with execute
+/// permissions (on Unix, at least one execute bit set).
+pub(crate) fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Locate an executable binary on `PATH` without spawning an external `which`.
+///
+/// If `name` already contains a path separator, checks that path directly.
+/// Returns the first regular file with execute permissions found.
+pub fn find_in_path(name: &str) -> Option<PathBuf> {
+    if name.is_empty() {
+        return None;
+    }
+    if name.contains(std::path::MAIN_SEPARATOR) || name.contains('/') {
+        let path = PathBuf::from(name);
+        return is_executable_file(&path).then_some(path);
+    }
+
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let candidate = dir.join(name);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 // ── State I/O ─────────────────────────────────────────────────────────────────
@@ -240,21 +369,65 @@ pub fn read(dir: &Path) -> io::Result<State> {
 
 /// Write `state` to `<dir>/state.json` atomically.
 ///
-/// The file is written to a sibling `.state.json.tmp`, then renamed. This
-/// ensures the state file is always either the old or the new content, never
-/// a partial write.
+/// The file is created exclusively (`create_new`) as a unique sibling temp file
+/// with explicit non-world-writable permissions (`0o644` by default, or the
+/// existing file's mode with world-write and execute bits cleared), synced, and
+/// renamed into place. This prevents partial writes, symlink clobbering, and
+/// world-writable files under a permissive `umask`.
 pub fn write(dir: &Path, state: &State) -> io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
     fs::create_dir_all(dir)?;
     let dest = dir.join("state.json");
-    let tmp = dir.join(".state.json.tmp");
     let json = serde_json::to_string_pretty(state).map_err(io::Error::other)?;
-    {
-        let mut f = fs::File::create(&tmp)?;
-        f.write_all(json.as_bytes())?;
-        f.flush()?;
-        f.sync_all()?;
+
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(&dest)
+            .ok()
+            .map(|m| (m.permissions().mode() & 0o664) | 0o600)
+            .unwrap_or(0o644)
+    };
+
+    let (tmp, mut file) = loop {
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = dir.join(format!(".state.json.tmp.{}.{seq}", std::process::id()));
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(mode);
+        }
+        match opts.open(&candidate) {
+            Ok(f) => break (candidate, f),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+
+    let write_res = (|| -> io::Result<()> {
+        file.write_all(json.as_bytes())?;
+        file.flush()?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
     }
-    fs::rename(&tmp, &dest)
+
+    if let Err(e) = fs::rename(&tmp, &dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+
+    Ok(())
 }
 
 // ── Lock file ─────────────────────────────────────────────────────────────────
@@ -409,35 +582,37 @@ mod tests {
     use super::*;
     use std::fs;
 
-    fn tmpdir() -> tempdir::TempDir {
-        tempdir::TempDir::new("synapse-state-test").unwrap()
+    fn tmpdir() -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix("synapse-state-test-")
+            .tempdir()
+            .unwrap()
     }
 
-    // Inline a minimal tempdir to avoid the dep — just a wrapper around
-    // std::env::temp_dir + a unique suffix. Uses an atomic counter instead of
-    // subsec_nanos so parallel tests never collide on the same path.
-    mod tempdir {
-        use std::path::{Path, PathBuf};
-        use std::sync::atomic::{AtomicU64, Ordering};
+    struct EnvGuard {
+        key: &'static str,
+        prev: Option<std::ffi::OsString>,
+    }
 
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-
-        pub struct TempDir(PathBuf);
-        impl TempDir {
-            pub fn new(prefix: &str) -> std::io::Result<Self> {
-                let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-                let dir =
-                    std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id(),));
-                std::fs::create_dir_all(&dir)?;
-                Ok(Self(dir))
-            }
-            pub fn path(&self) -> &Path {
-                &self.0
-            }
+    impl EnvGuard {
+        fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+            let prev = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, prev }
         }
-        impl Drop for TempDir {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
+
+        fn remove(key: &'static str) -> Self {
+            let prev = std::env::var_os(key);
+            std::env::remove_var(key);
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
             }
         }
     }
@@ -481,20 +656,11 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
 
-        let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
-        let prev_home = std::env::var_os("HOME");
-        std::env::remove_var("XDG_CONFIG_HOME");
-        std::env::remove_var("HOME");
+        let _xdg = EnvGuard::remove("XDG_CONFIG_HOME");
+        let _home = EnvGuard::remove("HOME");
 
         let dir = config_dir();
-
-        if let Some(v) = prev_xdg {
-            std::env::set_var("XDG_CONFIG_HOME", v);
-        }
-        if let Some(v) = prev_home {
-            std::env::set_var("HOME", v);
-        }
-
+        assert!(dir.is_absolute(), "config_dir must be absolute: {dir:?}");
         assert!(
             !dir.starts_with("/tmp"),
             "state would be written under /tmp: {dir:?}"
@@ -510,14 +676,8 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
 
-        let prev = std::env::var_os("HOME");
-        std::env::remove_var("HOME");
-        let resolved = home_dir();
-        if let Some(v) = prev {
-            std::env::set_var("HOME", v);
-        }
-
-        let home = resolved.expect("passwd lookup should provide a home directory");
+        let _home = EnvGuard::remove("HOME");
+        let home = home_dir().expect("passwd lookup should provide a home directory");
         assert!(
             home.is_absolute(),
             "home must be absolute or scheduler paths resolve against PWD=/: {home:?}"
@@ -531,17 +691,8 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
 
-        let prev = std::env::var_os("HOME");
-        std::env::set_var("HOME", "/custom/home");
-        let resolved = home_dir();
-
-        // Restore before the assertion so unwinding leaves the env clean
-        match prev {
-            Some(v) => std::env::set_var("HOME", v),
-            None => std::env::remove_var("HOME"),
-        }
-
-        assert_eq!(resolved, Some(PathBuf::from("/custom/home")));
+        let _home = EnvGuard::set("HOME", "/custom/home");
+        assert_eq!(home_dir(), Some(PathBuf::from("/custom/home")));
     }
 
     /// An empty `HOME` must not produce a path rooted at the filesystem root.
@@ -551,14 +702,11 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
 
-        let prev = std::env::var_os("HOME");
-        std::env::set_var("HOME", "");
+        let _xdg = EnvGuard::remove("XDG_CONFIG_HOME");
+        let _home = EnvGuard::set("HOME", "");
         let dir = config_dir();
-        match prev {
-            Some(v) => std::env::set_var("HOME", v),
-            None => std::env::remove_var("HOME"),
-        }
 
+        assert!(dir.is_absolute(), "config_dir must be absolute: {dir:?}");
         assert_ne!(
             dir,
             PathBuf::from("/.config/synapse"),
@@ -566,15 +714,114 @@ mod tests {
         );
     }
 
+    /// Per XDG Base Directory Specification, a relative `XDG_CONFIG_HOME` must
+    /// be ignored so paths never resolve against an arbitrary CWD.
+    #[test]
+    fn relative_xdg_config_home_is_ignored() {
+        let _guard = crate::test_utils::XDG_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let _xdg = EnvGuard::set("XDG_CONFIG_HOME", "relative/config");
+        let _home = EnvGuard::set("HOME", "/custom/home");
+        assert_eq!(
+            try_config_dir().unwrap(),
+            PathBuf::from("/custom/home/.config/synapse")
+        );
+    }
+
+    #[test]
+    fn try_dirs_from_errors_when_no_absolute_dir_available() {
+        use std::ffi::OsStr;
+
+        let err = try_dirs_from(
+            Some(OsStr::new("rel/xdg")),
+            Some(OsStr::new("rel/home")),
+            || None,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("cannot resolve Synapse config directory"),
+            "unexpected error: {err}"
+        );
+
+        let err_none = try_dirs_from(None, None, || None).unwrap_err();
+        assert!(err_none.contains("cannot resolve Synapse config directory"));
+    }
+
     #[test]
     fn write_is_atomic_no_tmp_left_on_success() {
         let d = tmpdir();
         write(d.path(), &State::default()).unwrap();
-        assert!(
-            !d.path().join(".state.json.tmp").exists(),
-            "tmp file leaked"
-        );
+        let tmp_entries: Vec<_> = fs::read_dir(d.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".state.json.tmp")
+            })
+            .collect();
+        assert!(tmp_entries.is_empty(), "tmp file leaked: {tmp_entries:?}");
         assert!(d.path().join("state.json").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_sets_non_world_writable_permissions_and_preserves_restrictive_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let d = tmpdir();
+        let dest = d.path().join("state.json");
+
+        write(d.path(), &State::default()).unwrap();
+        let mode = fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode & 0o002,
+            0,
+            "state.json must never be world-writable: {mode:o}"
+        );
+
+        // If the user restricted state.json to 0600, subsequent writes preserve it.
+        fs::set_permissions(&dest, fs::Permissions::from_mode(0o600)).unwrap();
+        write(d.path(), &State::default()).unwrap();
+        let mode_after = fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode_after, 0o600,
+            "restrictive state.json permissions should be preserved"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_in_path_skips_non_executable_and_finds_executable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _guard = crate::test_utils::XDG_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let d1 = tmpdir();
+        let d2 = tmpdir();
+        let d3 = tmpdir();
+
+        // d1 has a directory with the target name (must be skipped).
+        fs::create_dir(d1.path().join("mytool")).unwrap();
+        // d2 has a non-executable regular file (must be skipped).
+        let non_exec = d2.path().join("mytool");
+        fs::write(&non_exec, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).unwrap();
+        // d3 has an executable regular file (must be selected).
+        let exec = d3.path().join("mytool");
+        fs::write(&exec, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&exec, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let joined = std::env::join_paths([d1.path(), d2.path(), d3.path()]).unwrap();
+        let _path = EnvGuard::set("PATH", joined);
+
+        assert_eq!(find_in_path("mytool"), Some(exec));
+        assert_eq!(find_in_path("definitely-missing-tool"), None);
+        assert_eq!(find_in_path(""), None);
     }
 
     #[test]

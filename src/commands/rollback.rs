@@ -1,5 +1,5 @@
 use std::io;
-use std::path::Path;
+use std::path::{Component, Path};
 
 use crate::state;
 
@@ -23,8 +23,10 @@ pub fn run(package: Option<&str>) -> io::Result<()> {
     let targets: Vec<String> = match package {
         Some(name) => {
             if !st.packages.contains_key(name) {
-                eprintln!("error: '{name}' is not installed");
-                std::process::exit(1);
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("'{name}' is not installed"),
+                ));
             }
             vec![name.to_string()]
         }
@@ -60,11 +62,13 @@ pub fn run(package: Option<&str>) -> io::Result<()> {
     let mut failures = Vec::new();
 
     for name in &rollable {
-        let target = st
+        let Some(target) = st
             .packages
             .get(name)
             .and_then(|record| record.history.first().cloned())
-            .expect("rollable implies non-empty history");
+        else {
+            continue;
+        };
         // The version being replaced — its store path is what undo restores
         // if the profile transaction or the state write fails.
         let prior_store_path = st
@@ -72,31 +76,42 @@ pub fn run(package: Option<&str>) -> io::Result<()> {
             .get(name)
             .and_then(|record| record.store_path.clone());
 
-        let had_previous = match &target.store_path {
-            Some(path) if Path::new(path).exists() => {
-                println!("  {name}: restoring profile path for {}", target.version);
-                match crate::commands::update::replace_profile_package(
-                    &nix_bin,
-                    name,
-                    path,
-                    &flake_dir,
-                    prior_store_path.as_deref(),
-                ) {
-                    Ok(had_previous) => had_previous,
-                    Err(error) => {
-                        eprintln!("  {name}: rollback failed: {error}");
-                        failures.push(format!("{name}: {error}"));
-                        continue;
-                    }
+        let path = match target.store_path.as_deref() {
+            Some(raw) => match validate_store_path(raw) {
+                Ok(()) => raw,
+                Err(reason) => {
+                    let message = format!(
+                        "rollback path for {} is invalid or unavailable: {reason}",
+                        target.version
+                    );
+                    eprintln!("  {name}: {message}");
+                    failures.push(format!("{name}: {message}"));
+                    continue;
                 }
-            }
-            _ => {
+            },
+            None => {
                 let message = format!(
-                    "rollback path for {} is unavailable; profile history was removed",
+                    "rollback path for {} is unavailable; no Nix store path was recorded",
                     target.version
                 );
                 eprintln!("  {name}: {message}");
                 failures.push(format!("{name}: {message}"));
+                continue;
+            }
+        };
+
+        println!("  {name}: restoring profile path for {}", target.version);
+        let had_previous = match crate::commands::update::replace_profile_package(
+            &nix_bin,
+            name,
+            path,
+            &flake_dir,
+            prior_store_path.as_deref(),
+        ) {
+            Ok(had_previous) => had_previous,
+            Err(error) => {
+                eprintln!("  {name}: rollback failed: {error}");
+                failures.push(format!("{name}: {error}"));
                 continue;
             }
         };
@@ -148,9 +163,183 @@ pub fn run(package: Option<&str>) -> io::Result<()> {
     }
 }
 
+/// Validate a recorded Nix store path syntactically before touching the
+/// filesystem or passing it to `nix profile install`.
+fn validate_store_path_syntax(path: &str) -> Result<(), String> {
+    if path
+        .chars()
+        .any(|c| c.is_whitespace() || c == '\0' || c.is_control())
+    {
+        return Err("store path contains whitespace or control characters".to_string());
+    }
+    let Some(rest) = path.strip_prefix("/nix/store/") else {
+        return Err(format!("store path must start with /nix/store/: {path:?}"));
+    };
+    if rest.is_empty() {
+        return Err("store path is missing the /nix/store/<entry> name".to_string());
+    }
+    if rest
+        .split('/')
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        || Path::new(path)
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    {
+        return Err(format!(
+            "store path must not contain empty, '.', or '..' components: {path:?}"
+        ));
+    }
+    Ok(())
+}
+
+/// Validate that `path` is a safe `/nix/store/...` path and still exists on
+/// disk.
+fn validate_store_path(path: &str) -> Result<(), String> {
+    validate_store_path_syntax(path)?;
+    if !Path::new(path).exists() {
+        return Err(format!(
+            "{path} no longer exists on disk (it may have been garbage-collected)"
+        ));
+    }
+    Ok(())
+}
+
 fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+    use tempfile::TempDir;
+
+    struct EnvGuard {
+        key: &'static str,
+        prev: Option<OsString>,
+    }
+
+    impl EnvGuard {
+        fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+            let prev = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    #[test]
+    fn store_path_syntax_accepts_valid_nix_store_paths() {
+        assert!(validate_store_path_syntax(
+            "/nix/store/0123456789abcdef0123456789abcdef-herdr-0.9.0"
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn store_path_syntax_rejects_non_store_paths() {
+        for bad in [
+            "",
+            "/tmp/evil",
+            "relative/path",
+            "/nix/store",
+            "/nix/store/",
+            "github:evil/repo#herdr",
+            "--option",
+        ] {
+            assert!(
+                validate_store_path_syntax(bad).is_err(),
+                "expected syntax rejection for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn store_path_syntax_rejects_parent_and_cur_dir_components() {
+        for bad in [
+            "/nix/store/../etc/passwd",
+            "/nix/store/abc/../def",
+            "/nix/store/./abc",
+            "/nix/store/..",
+        ] {
+            assert!(
+                validate_store_path_syntax(bad).is_err(),
+                "expected traversal rejection for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn store_path_syntax_rejects_whitespace_nul_and_control_chars() {
+        for bad in [
+            "/nix/store/abc def",
+            "/nix/store/abc\tdef",
+            "/nix/store/abc\ndef",
+            "/nix/store/abc\rdef",
+            "/nix/store/abc\0def",
+            "/nix/store/abc\x1bdef",
+        ] {
+            assert!(
+                validate_store_path_syntax(bad).is_err(),
+                "expected control/whitespace rejection for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn store_path_validation_reports_missing_path_cleanly() {
+        let err = validate_store_path("/nix/store/00000000000000000000000000000000-nonexistent")
+            .unwrap_err();
+        assert!(err.contains("no longer exists"));
+    }
+
+    #[test]
+    fn rollback_unknown_package_returns_error_and_releases_lock() {
+        let _guard = crate::test_utils::XDG_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = TempDir::new().unwrap();
+        let _env = EnvGuard::set("XDG_CONFIG_HOME", dir.path());
+
+        let cfg = state::config_dir();
+        let mut st = state::State::default();
+        st.set_package("herdr", "0.9.0");
+        state::write(&cfg, &st).unwrap();
+
+        let err = run(Some("unknown-pkg")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(err.to_string().contains("unknown-pkg"));
+        // Lock must have been dropped cleanly (no std::process::exit).
+        state::acquire(&cfg)
+            .expect("lock should be free after error")
+            .release();
+    }
+
+    #[test]
+    fn rollback_with_empty_history_succeeds_without_mutating_state() {
+        let _guard = crate::test_utils::XDG_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = TempDir::new().unwrap();
+        let _env = EnvGuard::set("XDG_CONFIG_HOME", dir.path());
+
+        let cfg = state::config_dir();
+        let mut st = state::State::default();
+        st.set_package("herdr", "0.9.0");
+        state::write(&cfg, &st).unwrap();
+
+        assert!(run(Some("herdr")).is_ok());
+        assert_eq!(state::read(&cfg).unwrap(), st);
+    }
 }
