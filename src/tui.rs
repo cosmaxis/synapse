@@ -3,10 +3,10 @@
 //! Flow:
 //!   1. Show detected OS/arch and whether Nix is available.
 //!   2. Multi-select which packages to install.
-//!   3. For each selected package, run `nix build .#<name>` and tail its
-//!      stderr for `nix-fast-build`-style progress lines.
-//!   4. Show a per-package progress bar with ETA.
-//!   5. On completion, run a `synapse doctor` stub to verify installed binaries.
+//!   3. For each selected package, install it into the Synapse Nix profile
+//!      and record the version and store path in `state.json`.
+//!   4. Show a per-package progress bar with elapsed time.
+//!   5. On completion, verify installed binaries in the Synapse profile or on `PATH`.
 //!   6. Ctrl+C exits while selecting; an in-flight profile transaction runs to
 //!      completion so the UI never reports an abort while Nix is still mutating.
 
@@ -39,7 +39,7 @@ use crate::state;
 /// A managed package Synapse can install.
 #[derive(Debug, Clone)]
 pub struct Package {
-    /// Nix attribute name (`nix build .#<nix_attr>`).
+    /// Nix flake package attribute name.
     pub nix_attr: &'static str,
     /// Human-readable name.
     pub name: &'static str,
@@ -105,6 +105,7 @@ pub enum InstallStatus {
     Failed(String),
 }
 
+#[cfg(test)]
 impl InstallStatus {
     pub fn is_terminal(&self) -> bool {
         matches!(self, Self::Done | Self::Failed(_))
@@ -182,7 +183,7 @@ fn draw_header(f: &mut Frame, state: &InstallerState, area: ratatui::layout::Rec
     };
     let nix_str = match &state.nix_status {
         nix::NixStatus::Supported(v) => format!("Nix {v} ✓"),
-        nix::NixStatus::TooOld(v) => format!("Nix {v} (too old, need 2.24+)"),
+        nix::NixStatus::TooOld(v) => format!("Nix {v} (too old, need {}+)", nix::MIN_VERSION),
         nix::NixStatus::Missing => "Nix not found".to_string(),
     };
     let nix_style = match &state.nix_status {
@@ -246,17 +247,6 @@ fn draw_select(f: &mut Frame, state: &mut InstallerState, area: ratatui::layout:
 }
 
 fn draw_progress(f: &mut Frame, state: &InstallerState, area: ratatui::layout::Rect) {
-    let n = PACKAGES
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| state.selected[*i])
-        .count();
-    let done = state
-        .install_status
-        .iter()
-        .filter(|s| s.is_terminal())
-        .count();
-
     // One row per selected package.
     let constraints: Vec<Constraint> = state
         .selected
@@ -303,8 +293,6 @@ fn draw_progress(f: &mut Frame, state: &InstallerState, area: ratatui::layout::R
         }
         row += 1;
     }
-
-    let _ = (n, done); // used in footer
 }
 
 fn draw_footer(f: &mut Frame, state: &InstallerState, area: ratatui::layout::Rect) {
@@ -397,25 +385,21 @@ fn spawn_install(
     rx
 }
 
-/// Post-install verification — stubs the `synapse doctor` check (full impl SYN-11).
+/// Post-install verification for installed binaries.
 ///
 /// Returns a list of `(binary, ok)` pairs.
 pub fn doctor_check(binaries: &[&str]) -> Vec<(String, bool)> {
     binaries
         .iter()
         .map(|bin| {
-            // Prefer the Synapse profile: `which` only sees PATH, which does
-            // not include the profile until setup-shell has run.
+            // Prefer the Synapse profile: PATH does not include the profile
+            // until `synapse setup-shell` has run.
             let in_profile = crate::commands::update::synapse_profile()
                 .map(|profile| {
                     crate::commands::update::is_executable(&profile.join("bin").join(bin))
                 })
                 .unwrap_or(false);
-            let on_path = Command::new("which")
-                .arg(bin)
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false);
+            let on_path = state::find_in_path(bin).is_some();
             (bin.to_string(), in_profile || on_path)
         })
         .collect()
@@ -438,6 +422,58 @@ const FOOTER_ROWS: u16 = 3;
 // of these constants into an inconsistent state fails the build rather than
 // panicking inside ratatui at runtime.
 const _: () = assert!(MIN_HEIGHT > HEADER_ROWS + FOOTER_ROWS);
+
+/// RAII guard that restores raw mode, alternate screen, and cursor visibility
+/// unconditionally on exit — including early error returns and panics.
+struct TerminalGuard {
+    terminal: Option<Terminal<CrosstermBackend<io::Stdout>>>,
+    alt_screen: bool,
+    raw_mode: bool,
+}
+
+impl TerminalGuard {
+    fn enter() -> io::Result<Self> {
+        enable_raw_mode()?;
+        let mut guard = Self {
+            terminal: None,
+            alt_screen: false,
+            raw_mode: true,
+        };
+        execute!(io::stdout(), EnterAlternateScreen)?;
+        guard.alt_screen = true;
+        let backend = CrosstermBackend::new(io::stdout());
+        guard.terminal = Some(Terminal::new(backend)?);
+        Ok(guard)
+    }
+
+    fn terminal_mut(&mut self) -> &mut Terminal<CrosstermBackend<io::Stdout>> {
+        self.terminal
+            .as_mut()
+            .expect("TerminalGuard is initialized with a Terminal")
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        // Attempt every restore step independently so one failure never leaves
+        // the terminal stuck in raw mode or on the alternate screen, and never
+        // mask the caller's error or panic during unwinding.
+        if self.raw_mode {
+            let _ = disable_raw_mode();
+            self.raw_mode = false;
+        }
+        if let Some(terminal) = self.terminal.as_mut() {
+            if self.alt_screen {
+                let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
+                self.alt_screen = false;
+            }
+            let _ = terminal.show_cursor();
+        } else if self.alt_screen {
+            let _ = execute!(io::stdout(), LeaveAlternateScreen);
+            self.alt_screen = false;
+        }
+    }
+}
 
 /// Run the interactive TUI installer.
 ///
@@ -477,26 +513,35 @@ pub fn run(flake_dir: &std::path::Path) -> io::Result<()> {
         }
     }
 
-    // Set up terminal.
-    enable_raw_mode()?;
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
-    let backend = CrosstermBackend::new(io::stdout());
-    let mut terminal = Terminal::new(backend)?;
-
+    let mut guard = TerminalGuard::enter()?;
     let mut app = InstallerState::new();
+    let mut missing_bins = Vec::new();
 
     // Warn if Nix is missing before entering the loop — we still let the user
     // browse the selector, but "install" is gated on Nix being present.
     // Resolved absolutely so the same lookup works under a scheduler's minimal PATH.
     let nix_bin = nix::resolve_bin().unwrap_or_else(|| "nix".to_string());
 
-    let result = event_loop(&mut terminal, &mut app, flake_dir, &nix_bin);
+    let result = event_loop(
+        guard.terminal_mut(),
+        &mut app,
+        flake_dir,
+        &nix_bin,
+        &mut missing_bins,
+    );
 
-    // Restore terminal regardless of how we exit.
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-    terminal.show_cursor()?;
+    // Restore the normal screen before printing post-install hints so stderr
+    // output is never scrambled on the alternate screen, and never mask
+    // `result` with teardown errors.
+    drop(guard);
+
+    if !missing_bins.is_empty() {
+        eprintln!(
+            "warning: installed binaries not found on PATH: {}",
+            missing_bins.join(", ")
+        );
+        eprintln!("  run `synapse setup-shell` to add the Synapse profile to your shell");
+    }
 
     result
 }
@@ -506,6 +551,7 @@ fn event_loop(
     app: &mut InstallerState,
     flake_dir: &std::path::Path,
     nix_bin: &str,
+    missing_bins: &mut Vec<String>,
 ) -> io::Result<()> {
     let tick = Duration::from_millis(200);
 
@@ -537,7 +583,7 @@ fn event_loop(
                                 // Cannot install without Nix; the header already shows the error.
                             } else {
                                 app.step = Step::Installing;
-                                run_installs(terminal, app, flake_dir, nix_bin)?;
+                                run_installs(terminal, app, flake_dir, nix_bin, missing_bins)?;
                             }
                         }
                         _ => {}
@@ -568,8 +614,9 @@ fn run_installs(
     app: &mut InstallerState,
     flake_dir: &std::path::Path,
     nix_bin: &str,
+    missing_bins: &mut Vec<String>,
 ) -> io::Result<()> {
-    let cfg_dir = state::config_dir();
+    let cfg_dir = state::try_config_dir().map_err(io::Error::other)?;
 
     let _lock = match state::acquire(&cfg_dir) {
         Ok(l) => l,
@@ -601,6 +648,7 @@ fn run_installs(
 
     let tick = Duration::from_millis(200);
     let mut failures = Vec::new();
+    let mut draw_failed = false;
 
     for (i, pkg) in PACKAGES.iter().enumerate() {
         if !app.selected[i] {
@@ -624,7 +672,6 @@ fn run_installs(
         // A failed draw must not abandon the worker: the lock releases on
         // early return while Nix may still be mutating the profile. Record the
         // failure and keep draining rx until the install reports back.
-        let mut draw_failed = false;
         let result = loop {
             if !draw_failed && terminal.draw(|f| draw(f, app)).is_err() {
                 draw_failed = true;
@@ -679,30 +726,27 @@ fn run_installs(
             }
         }
 
-        terminal.draw(|f| draw(f, app))?;
+        if !draw_failed && terminal.draw(|f| draw(f, app)).is_err() {
+            draw_failed = true;
+        }
     }
 
     app.step = Step::Done;
 
-    // Doctor stub: verify installed binaries.
+    // Verify installed binaries are reachable; the caller prints any warning
+    // after leaving the alternate screen.
     let bins: Vec<&str> = PACKAGES
         .iter()
         .enumerate()
         .filter(|(i, _)| app.selected[*i] && matches!(app.install_status[*i], InstallStatus::Done))
         .map(|(_, p)| p.name)
         .collect();
-    let missing: Vec<String> = doctor_check(&bins)
+    *missing_bins = doctor_check(&bins)
         .into_iter()
         .filter(|(_, ok)| !ok)
         .map(|(bin, _)| bin)
         .collect();
-    if !missing.is_empty() {
-        eprintln!(
-            "warning: installed binaries not found on PATH: {}",
-            missing.join(", ")
-        );
-        eprintln!("  run `synapse setup-shell` to add the Synapse profile to your shell");
-    }
+
     if failures.is_empty() {
         Ok(())
     } else {

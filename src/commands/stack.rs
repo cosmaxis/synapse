@@ -1,23 +1,103 @@
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::secrets;
+use crate::{omp, secrets};
 
 const STACK_VERSION: u32 = 1;
 const MANIFEST_FILE: &str = "stack.json";
-const DEFAULT_PROFILE: &str = "default";
+const DEFAULT_PROFILE: &str = omp::DEFAULT_PROFILE;
+
+static SIBLING_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, Default)]
+pub struct StackCaptureOptions<'a> {
+    pub output: Option<&'a Path>,
+    pub with_secrets: bool,
+    pub passphrase_stdin: bool,
+    pub preview: bool,
+    pub json: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct StackRestoreOptions<'a> {
+    pub input: Option<&'a Path>,
+    pub remote: Option<&'a str>,
+    pub git_root: &'a str,
+    pub trust: bool,
+    pub force: bool,
+    pub with_secrets: bool,
+    pub passphrase_stdin: bool,
+    pub preview: bool,
+    pub json: bool,
+}
+
+impl Default for StackRestoreOptions<'_> {
+    fn default() -> Self {
+        Self {
+            input: None,
+            remote: None,
+            git_root: "root",
+            trust: false,
+            force: false,
+            with_secrets: false,
+            passphrase_stdin: false,
+            preview: false,
+            json: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ProfilePreview {
+    name: String,
+    plugins: Vec<String>,
+    mcp_servers: Vec<String>,
+    has_settings: bool,
+    has_plugin_settings: bool,
+    required_env: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct StackCapturePreview {
+    mode: &'static str,
+    output: Option<PathBuf>,
+    with_secrets: bool,
+    active_profile: Option<String>,
+    profiles: Vec<ProfilePreview>,
+    skillshare: Option<SkillshareSource>,
+    secret_var_names: Vec<String>,
+    warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct StackRestorePreview {
+    mode: &'static str,
+    input: Option<PathBuf>,
+    remote_bootstrap: Option<SkillshareSource>,
+    with_secrets: bool,
+    secrets_snapshot_present: bool,
+    active_profile: Option<String>,
+    profiles: Vec<ProfilePreview>,
+    skillshare: Option<SkillshareSource>,
+    missing_env: Vec<String>,
+    warnings: Vec<String>,
+    preflight_issues: Vec<String>,
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StackManifest {
     version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    active_profile: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     omp_profiles: Vec<OmpProfile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -34,6 +114,10 @@ struct OmpProfile {
     mcp: Option<Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     required_env: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    settings: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    plugin_settings: Option<Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -60,13 +144,102 @@ struct SkillshareSource {
     git_root: String,
 }
 
-pub fn capture(output: Option<&Path>) -> io::Result<()> {
-    capture_inner(output, None)
+pub fn capture_with_options(options: &StackCaptureOptions<'_>) -> io::Result<()> {
+    if options.preview {
+        let preview = plan_capture_preview(options)?;
+        if options.json {
+            let encoded = serde_json::to_string_pretty(&preview)
+                .map_err(|error| invalid_data(error.to_string()))?;
+            println!("{encoded}");
+        } else {
+            let plugin_count: usize = preview.profiles.iter().map(|p| p.plugins.len()).sum();
+            let target = preview
+                .output
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "<unconfigured>".to_string());
+            println!(
+                "Preview: would capture {} OMP profile(s), {plugin_count} plugin(s) to {target} (no files written)",
+                preview.profiles.len()
+            );
+            if let Some(active) = &preview.active_profile {
+                println!("Active profile: {active}");
+            }
+            if options.with_secrets {
+                println!(
+                    "Would encrypt {} environment variable(s) into {}",
+                    preview.secret_var_names.len(),
+                    secrets::STACK_SECRETS_FILE
+                );
+            }
+            for warning in &preview.warnings {
+                eprintln!("warning: {warning}");
+            }
+        }
+        return Ok(());
+    }
+
+    let passphrase = if options.with_secrets {
+        Some(secrets::prompt_new_passphrase(options.passphrase_stdin)?)
+    } else {
+        None
+    };
+    capture_inner(options.output, passphrase.as_ref())
 }
 
-pub fn capture_with_secrets(output: Option<&Path>, passphrase_stdin: bool) -> io::Result<()> {
-    let passphrase = secrets::prompt_new_passphrase(passphrase_stdin)?;
-    capture_inner(output, Some(&passphrase))
+fn plan_capture_preview(options: &StackCaptureOptions<'_>) -> io::Result<StackCapturePreview> {
+    let output = match options.output {
+        Some(path) => Some(path.to_path_buf()),
+        None => default_stack_dir().ok(),
+    };
+    let scratch = tempfile::Builder::new()
+        .prefix("synapse-stack-preview-")
+        .tempdir()?;
+    let mut warnings = Vec::new();
+    let (manifest, _) = build_capture_in_staging(scratch.path(), false, &mut warnings)?;
+    warnings.extend(validate_manifest(&manifest)?);
+
+    let mut secret_vars = BTreeSet::new();
+    let profiles: Vec<ProfilePreview> = manifest
+        .omp_profiles
+        .iter()
+        .map(|profile| {
+            for var in &profile.required_env {
+                secret_vars.insert(var.clone());
+            }
+            profile_preview(profile)
+        })
+        .collect();
+
+    Ok(StackCapturePreview {
+        mode: "preview",
+        output,
+        with_secrets: options.with_secrets,
+        active_profile: manifest.active_profile,
+        profiles,
+        skillshare: manifest.skillshare,
+        secret_var_names: secret_vars.into_iter().collect(),
+        warnings,
+    })
+}
+
+fn profile_preview(profile: &OmpProfile) -> ProfilePreview {
+    let mut mcp_servers: Vec<String> = profile
+        .mcp
+        .as_ref()
+        .and_then(|mcp| mcp.get("mcpServers"))
+        .and_then(Value::as_object)
+        .map(|servers| servers.keys().cloned().collect())
+        .unwrap_or_default();
+    mcp_servers.sort();
+    ProfilePreview {
+        name: profile.name.clone(),
+        plugins: profile.plugins.iter().map(|p| p.name.clone()).collect(),
+        mcp_servers,
+        has_settings: profile.settings.is_some(),
+        has_plugin_settings: profile.plugin_settings.is_some(),
+        required_env: profile.required_env.clone(),
+    }
 }
 
 fn capture_inner(
@@ -77,7 +250,10 @@ fn capture_inner(
         Some(output) => output.to_path_buf(),
         None => default_stack_dir()?,
     };
-    let (manifest, secret_count) = capture_into_inner(&output, passphrase)?;
+    let (manifest, secret_count, warnings) = capture_into_inner_with_warnings(&output, passphrase)?;
+    for warning in warnings {
+        eprintln!("warning: {warning}");
+    }
     let plugin_count: usize = manifest
         .omp_profiles
         .iter()
@@ -100,6 +276,7 @@ fn capture_inner(
     Ok(())
 }
 
+#[cfg(test)]
 pub fn restore(
     input: Option<&Path>,
     remote: Option<&str>,
@@ -107,40 +284,68 @@ pub fn restore(
     trust: bool,
     force: bool,
 ) -> io::Result<()> {
-    restore_inner(input, remote, git_root, trust, force, false, false)
-}
-
-pub fn restore_with_secrets(
-    input: Option<&Path>,
-    remote: Option<&str>,
-    git_root: &str,
-    trust: bool,
-    force: bool,
-    passphrase_stdin: bool,
-) -> io::Result<()> {
-    restore_inner(
+    restore_with_options(&StackRestoreOptions {
         input,
         remote,
         git_root,
         trust,
         force,
-        true,
-        passphrase_stdin,
-    )
+        with_secrets: false,
+        passphrase_stdin: false,
+        preview: false,
+        json: false,
+    })
 }
 
-fn restore_inner(
-    input: Option<&Path>,
-    remote: Option<&str>,
-    git_root: &str,
-    trust: bool,
-    force: bool,
-    restore_secrets: bool,
-    passphrase_stdin: bool,
-) -> io::Result<()> {
-    if let Some(remote) = remote {
+pub fn restore_with_options(options: &StackRestoreOptions<'_>) -> io::Result<()> {
+    if options.preview {
+        let preview = plan_restore_preview(options)?;
+        if options.json {
+            let encoded = serde_json::to_string_pretty(&preview)
+                .map_err(|error| invalid_data(error.to_string()))?;
+            println!("{encoded}");
+        } else if let Some(bootstrap) = &preview.remote_bootstrap {
+            println!(
+                "Preview: would bootstrap Skillshare remote {} (git_root={}) for review (no files written)",
+                bootstrap.remote, bootstrap.git_root
+            );
+        } else {
+            let plugin_count: usize = preview.profiles.iter().map(|p| p.plugins.len()).sum();
+            let src = preview
+                .input
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "<unknown>".to_string());
+            println!(
+                "Preview: would restore {} OMP profile(s), {plugin_count} plugin(s) from {src} (no files written)",
+                preview.profiles.len()
+            );
+            if let Some(active) = &preview.active_profile {
+                println!("Active profile: {active}");
+            }
+            if options.with_secrets {
+                println!(
+                    "Encrypted secrets snapshot: {}",
+                    if preview.secrets_snapshot_present {
+                        "present (would decrypt into local secrets.env)"
+                    } else {
+                        "missing"
+                    }
+                );
+            }
+            for warning in &preview.warnings {
+                eprintln!("warning: {warning}");
+            }
+            for issue in &preview.preflight_issues {
+                eprintln!("preflight issue: {issue}");
+            }
+        }
+        return Ok(());
+    }
+
+    if let Some(remote) = options.remote {
         let already_initialized = skillshare_repository()?.is_some();
-        ensure_skillshare_repository(remote, git_root)?;
+        ensure_skillshare_repository(remote, options.git_root)?;
         if !already_initialized {
             let stack = default_stack_dir()?;
             println!("Cloned Skillshare stack source.");
@@ -150,7 +355,7 @@ fn restore_inner(
             );
             println!(
                 "Then run: synapse stack restore --trust{}",
-                if restore_secrets {
+                if options.with_secrets {
                     " --with-secrets"
                 } else {
                     ""
@@ -159,20 +364,25 @@ fn restore_inner(
             return Ok(());
         }
     }
-    if !trust {
+    if !options.trust {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "stack restore installs executable plugins and MCP commands; review the capture and pass --trust",
         ));
     }
-    let input = match input {
+    let input = match options.input {
         Some(input) => input.to_path_buf(),
         None => default_stack_dir()?,
     };
     let manifest = read_manifest(&input)?;
-    validate_manifest(&manifest)?;
-    validate_skillshare_preflight(&manifest)?;
-    let secret_values = if restore_secrets {
+    let mut warnings = validate_manifest(&manifest)?;
+    // Run ALL preflight checks (Skillshare, OMP/Bun/Git binaries, snapshot
+    // integrity, MCP conflict detection, and secret snapshot presence) BEFORE
+    // prompting, acquiring locks, or mutating secrets.env / shell rc files.
+    let preflight = preflight_restore(&input, &manifest, options.force)?;
+    warnings.extend(preflight.warnings.clone());
+
+    let secret_values = if options.with_secrets {
         let snapshot = input.join(secrets::STACK_SECRETS_FILE);
         if !snapshot.is_file() {
             return Err(io::Error::new(
@@ -185,14 +395,23 @@ fn restore_inner(
         }
         Some(secrets::read_snapshot(
             &snapshot,
-            secrets::prompt_passphrase(passphrase_stdin)?,
+            secrets::prompt_passphrase(options.passphrase_stdin)?,
         )?)
     } else {
         None
     };
-    // Secrets and shell config land BEFORE the stack is rewritten: if either
-    // fails, nothing has changed yet and the error is actionable instead of
-    // leaving a restored stack whose credentials never arrived.
+
+    for warning in &warnings {
+        eprintln!("warning: {warning}");
+    }
+
+    let config_dir = crate::state::try_config_dir().map_err(io::Error::other)?;
+    let _lock = crate::state::acquire(&config_dir)
+        .map_err(|error| io::Error::other(format!("cannot acquire Synapse state lock: {error}")))?;
+
+    // Secrets and shell config land BEFORE the stack is rewritten (and only
+    // after all preflight checks have succeeded): if either fails, the stack
+    // has not been mutated yet.
     if let Some(values) = &secret_values {
         let local = install_secret_environment(values)?;
         println!(
@@ -201,12 +420,81 @@ fn restore_inner(
             local.display()
         );
     }
-    restore_from(&input, &manifest, force)?;
+    restore_from_preflighted(&input, &manifest, options.force, &preflight)?;
     if secret_values.is_none() && input.join(secrets::STACK_SECRETS_FILE).is_file() {
         println!("Encrypted secrets are available; rerun with --with-secrets to restore them.");
     }
     println!("Restored AI stack from {}", input.display());
     Ok(())
+}
+
+fn plan_restore_preview(options: &StackRestoreOptions<'_>) -> io::Result<StackRestorePreview> {
+    if let Some(remote) = options.remote {
+        validate_remote(remote)?;
+        if !matches!(options.git_root, "root" | "skills" | "agents" | "extras") {
+            return Err(invalid_input("invalid Skillshare git_root"));
+        }
+        if options.input.is_none() && skillshare_repository()?.is_none() {
+            return Ok(StackRestorePreview {
+                mode: "preview",
+                input: None,
+                remote_bootstrap: Some(SkillshareSource {
+                    remote: remote.to_string(),
+                    git_root: options.git_root.to_string(),
+                }),
+                with_secrets: options.with_secrets,
+                secrets_snapshot_present: false,
+                active_profile: None,
+                profiles: Vec::new(),
+                skillshare: None,
+                missing_env: Vec::new(),
+                warnings: Vec::new(),
+                preflight_issues: Vec::new(),
+            });
+        }
+    }
+
+    let input = match options.input {
+        Some(input) => input.to_path_buf(),
+        None => default_stack_dir()?,
+    };
+    let manifest = read_manifest(&input)?;
+    let mut warnings = validate_manifest(&manifest)?;
+    let mut preflight_issues = Vec::new();
+    match preflight_restore(&input, &manifest, options.force) {
+        Ok(preflight) => warnings.extend(preflight.warnings),
+        Err(error) => preflight_issues.push(error.to_string()),
+    }
+    let secrets_snapshot_present = input.join(secrets::STACK_SECRETS_FILE).is_file();
+    if options.with_secrets && !secrets_snapshot_present {
+        preflight_issues.push(format!(
+            "encrypted secret snapshot is missing at {}",
+            input.join(secrets::STACK_SECRETS_FILE).display()
+        ));
+    }
+
+    let mut missing_env = BTreeSet::new();
+    for profile in &manifest.omp_profiles {
+        for name in &profile.required_env {
+            if env::var_os(name).is_none_or(|value| value.is_empty()) {
+                missing_env.insert(name.clone());
+            }
+        }
+    }
+
+    Ok(StackRestorePreview {
+        mode: "preview",
+        input: Some(input),
+        remote_bootstrap: None,
+        with_secrets: options.with_secrets,
+        secrets_snapshot_present,
+        active_profile: manifest.active_profile,
+        profiles: manifest.omp_profiles.iter().map(profile_preview).collect(),
+        skillshare: manifest.skillshare,
+        missing_env: missing_env.into_iter().collect(),
+        warnings,
+        preflight_issues,
+    })
 }
 
 fn install_secret_environment(values: &BTreeMap<String, String>) -> io::Result<PathBuf> {
@@ -221,7 +509,10 @@ pub fn status(input: Option<&Path>) -> io::Result<()> {
         None => default_stack_dir()?,
     };
     let manifest = read_manifest(&input)?;
-    validate_manifest(&manifest)?;
+    let warnings = validate_manifest(&manifest)?;
+    for warning in warnings {
+        eprintln!("warning: {warning}");
+    }
 
     let mut missing = BTreeSet::new();
     for profile in &manifest.omp_profiles {
@@ -233,6 +524,9 @@ pub fn status(input: Option<&Path>) -> io::Result<()> {
     }
     println!("Stack: {}", input.display());
     println!("OMP profiles: {}", manifest.omp_profiles.len());
+    if let Some(active) = &manifest.active_profile {
+        println!("Active profile: {active}");
+    }
     println!(
         "Plugins: {}",
         manifest
@@ -276,10 +570,19 @@ fn capture_into(output: &Path) -> io::Result<StackManifest> {
     capture_into_inner(output, None).map(|(manifest, _)| manifest)
 }
 
+#[cfg(test)]
 fn capture_into_inner(
     output: &Path,
     passphrase: Option<&age::secrecy::SecretString>,
 ) -> io::Result<(StackManifest, usize)> {
+    capture_into_inner_with_warnings(output, passphrase)
+        .map(|(manifest, count, _)| (manifest, count))
+}
+
+fn capture_into_inner_with_warnings(
+    output: &Path,
+    passphrase: Option<&age::secrecy::SecretString>,
+) -> io::Result<(StackManifest, usize, Vec<String>)> {
     let parent = output
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
@@ -289,89 +592,101 @@ fn capture_into_inner(
         .and_then(|name| name.to_str())
         .ok_or_else(|| invalid_input("stack output must have a file name"))?;
     fs::create_dir_all(parent)?;
-    let staging = parent.join(format!(".{name}.tmp-{}", std::process::id()));
-    if staging.exists() {
-        fs::remove_dir_all(&staging)?;
+    let staging = tempfile::Builder::new()
+        .prefix(&format!(".{name}.tmp-"))
+        .tempdir_in(parent)?;
+
+    let mut warnings = Vec::new();
+    let (manifest, secret_values) =
+        build_capture_in_staging(staging.path(), passphrase.is_some(), &mut warnings)?;
+    write_json(&staging.path().join(MANIFEST_FILE), &manifest)?;
+    if let Some(passphrase) = passphrase {
+        secrets::write_snapshot(
+            &staging.path().join(secrets::STACK_SECRETS_FILE),
+            &secret_values,
+            passphrase,
+        )?;
+    } else {
+        preserve_secret_snapshot(output, staging.path())?;
     }
-    fs::create_dir(&staging)?;
 
-    let result = (|| {
-        let omp_root = omp_root()?;
-        let mut profiles = vec![(DEFAULT_PROFILE.to_string(), omp_root.clone())];
-        let profiles_dir = omp_root.join("profiles");
-        if profiles_dir.is_dir() {
-            let mut entries: Vec<_> = fs::read_dir(&profiles_dir)?.collect::<Result<_, _>>()?;
-            entries.sort_by_key(|entry| entry.file_name());
-            for entry in entries {
-                if entry.file_type()?.is_dir() {
-                    let name = entry.file_name().to_string_lossy().into_owned();
-                    if valid_profile_name(&name) {
-                        profiles.push((name, entry.path()));
-                    }
-                }
-            }
+    if output.exists() {
+        if !output.is_dir() {
+            return Err(invalid_input(format!(
+                "stack output {} is not a directory",
+                output.display()
+            )));
         }
+        let previous = unique_sibling_path(parent, &format!(".{name}.previous"));
+        fs::rename(output, &previous)?;
+        let staging_path = staging.keep();
+        if let Err(error) = fs::rename(&staging_path, output) {
+            let _ = fs::rename(&previous, output);
+            let _ = fs::remove_dir_all(&staging_path);
+            return Err(error);
+        }
+        fs::remove_dir_all(previous)?;
+    } else {
+        let staging_path = staging.keep();
+        if let Err(error) = fs::rename(&staging_path, output) {
+            let _ = fs::remove_dir_all(&staging_path);
+            return Err(error);
+        }
+    }
+    Ok((manifest, secret_values.len(), warnings))
+}
 
-        let mut omp_profiles = Vec::new();
-        let mut secret_values = BTreeMap::new();
-        for (name, root) in profiles {
-            let profile = if passphrase.is_some() {
-                capture_profile(&name, &root, &staging, Some(&mut secret_values))?
-            } else {
-                capture_profile(&name, &root, &staging, None)?
-            };
-            if !profile.plugins.is_empty() || profile.mcp.is_some() {
-                omp_profiles.push(profile);
-            }
-        }
-        let manifest = StackManifest {
-            version: STACK_VERSION,
-            omp_profiles,
-            skillshare: capture_skillshare()?,
-        };
-        write_json(&staging.join(MANIFEST_FILE), &manifest)?;
-        if let Some(passphrase) = passphrase {
-            secrets::write_snapshot(
-                &staging.join(secrets::STACK_SECRETS_FILE),
-                &secret_values,
-                passphrase,
-            )?;
+fn build_capture_in_staging(
+    staging: &Path,
+    collect_secrets: bool,
+    warnings: &mut Vec<String>,
+) -> io::Result<(StackManifest, BTreeMap<String, String>)> {
+    let home = crate::state::home_dir().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::NotFound, "cannot resolve OMP data directory")
+    })?;
+    let omp_root = omp::resolve_omp_root(&home);
+    let agent_override = omp::coding_agent_dir_override(&home);
+    let active_profile = omp::detect_active_profile(&omp_root);
+    let discovered = omp::discover_profiles(&omp_root).map_err(io::Error::other)?;
+
+    let mut omp_profiles = Vec::new();
+    let mut secret_values = BTreeMap::new();
+    for entry in discovered {
+        let agent_dir = profile_agent_dir(&entry.path, entry.is_default, agent_override.as_deref());
+        let profile = if collect_secrets {
+            capture_profile(
+                &entry.name,
+                &entry.path,
+                &agent_dir,
+                staging,
+                Some(&mut secret_values),
+                warnings,
+            )?
         } else {
-            preserve_secret_snapshot(output, &staging)?;
-        }
-        Ok((manifest, secret_values.len()))
-    })();
-
-    match result {
-        Ok(result) => {
-            if output.exists() {
-                if !output.is_dir() {
-                    fs::remove_dir_all(&staging).ok();
-                    return Err(invalid_input(format!(
-                        "stack output {} is not a directory",
-                        output.display()
-                    )));
-                }
-                let previous = parent.join(format!(".{name}.previous-{}", std::process::id()));
-                if previous.exists() {
-                    fs::remove_dir_all(&previous)?;
-                }
-                fs::rename(output, &previous)?;
-                if let Err(error) = fs::rename(&staging, output) {
-                    fs::rename(&previous, output).ok();
-                    return Err(error);
-                }
-                fs::remove_dir_all(previous)?;
-            } else {
-                fs::rename(&staging, output)?;
-            }
-            Ok(result)
-        }
-        Err(error) => {
-            fs::remove_dir_all(&staging).ok();
-            Err(error)
+            capture_profile(
+                &entry.name,
+                &entry.path,
+                &agent_dir,
+                staging,
+                None,
+                warnings,
+            )?
+        };
+        if !profile.plugins.is_empty()
+            || profile.mcp.is_some()
+            || profile.settings.is_some()
+            || profile.plugin_settings.is_some()
+        {
+            omp_profiles.push(profile);
         }
     }
+    let manifest = StackManifest {
+        version: STACK_VERSION,
+        active_profile,
+        omp_profiles,
+        skillshare: capture_skillshare()?,
+    };
+    Ok((manifest, secret_values))
 }
 
 fn preserve_secret_snapshot(output: &Path, staging: &Path) -> io::Result<()> {
@@ -392,8 +707,10 @@ fn preserve_secret_snapshot(output: &Path, staging: &Path) -> io::Result<()> {
 fn capture_profile(
     name: &str,
     root: &Path,
+    agent_dir: &Path,
     staging: &Path,
     secret_values: Option<&mut BTreeMap<String, String>>,
+    warnings: &mut Vec<String>,
 ) -> io::Result<OmpProfile> {
     let plugins_dir = root.join("plugins");
     let package = read_json_optional(&plugins_dir.join("package.json"))?;
@@ -407,6 +724,8 @@ fn capture_profile(
     if let Some(plugins) = lock_plugins {
         names.extend(plugins.keys().cloned());
     }
+    let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let plugin_path_map = disambiguated_path_components(&name_refs);
 
     let mut plugins = Vec::new();
     for plugin_name in names {
@@ -436,9 +755,14 @@ fn capture_profile(
                 )))
             }
         };
-        let source = capture_plugin_source(
+        let plugin_dir_name = plugin_path_map
+            .get(&plugin_name)
+            .map(String::as_str)
+            .unwrap_or(&plugin_name);
+        let source = capture_plugin_source_with_component(
             name,
             &plugin_name,
+            plugin_dir_name,
             dependencies.get(&plugin_name).map(String::as_str),
             state
                 .and_then(|state| state.get("version"))
@@ -454,7 +778,7 @@ fn capture_profile(
         });
     }
 
-    let mcp_path = root.join("agent").join("mcp.json");
+    let mcp_path = agent_dir.join("mcp.json");
     let (mcp, required_env) = match read_json_optional(&mcp_path)? {
         Some(value) => match secret_values {
             Some(secret_values) => {
@@ -469,17 +793,253 @@ fn capture_profile(
         None => (None, Vec::new()),
     };
 
+    let settings = capture_profile_settings(name, root, agent_dir, warnings)?;
+
     Ok(OmpProfile {
         name: name.to_string(),
         plugins,
         mcp,
         required_env,
+        settings,
+        plugin_settings: None,
     })
 }
 
+const PROFILE_SETTINGS_FILES: &[&str] = &[
+    "agent/config.yml",
+    "agent/config.yaml",
+    "config.yml",
+    "config.yaml",
+    "agent/settings.json",
+    "settings.json",
+];
+
+fn profile_settings_file_path(root: &Path, agent_dir: &Path, rel: &str) -> Option<PathBuf> {
+    match rel {
+        "agent/config.yml" => Some(agent_dir.join("config.yml")),
+        "agent/config.yaml" => Some(agent_dir.join("config.yaml")),
+        "config.yml" => Some(root.join("config.yml")),
+        "config.yaml" => Some(root.join("config.yaml")),
+        "agent/settings.json" => Some(agent_dir.join("settings.json")),
+        "settings.json" => Some(root.join("settings.json")),
+        _ => None,
+    }
+}
+
+fn capture_profile_settings(
+    profile_name: &str,
+    root: &Path,
+    agent_dir: &Path,
+    warnings: &mut Vec<String>,
+) -> io::Result<Option<Value>> {
+    let home = crate::state::home_dir();
+    let mut captured = Map::new();
+    for rel in PROFILE_SETTINGS_FILES {
+        let Some(path) = profile_settings_file_path(root, agent_dir, rel) else {
+            continue;
+        };
+        let parsed = if rel.ends_with(".json") {
+            read_json_optional(&path)?
+        } else {
+            match fs::read_to_string(&path) {
+                Ok(text) => {
+                    let yaml: serde_yaml::Value = serde_yaml::from_str(&text).map_err(|error| {
+                        invalid_data(format!(
+                            "invalid YAML in profile {profile_name:?} {rel}: {error}"
+                        ))
+                    })?;
+                    if yaml.is_null() {
+                        None
+                    } else {
+                        Some(serde_json::to_value(yaml).map_err(|error| {
+                            invalid_data(format!(
+                                "cannot convert profile {profile_name:?} {rel} to JSON: {error}"
+                            ))
+                        })?)
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error),
+            }
+        };
+        let Some(value) = parsed else {
+            continue;
+        };
+        let mut sanitized = match sanitize_non_secret_json(
+            &format!("profile {profile_name:?} {rel}"),
+            &value,
+            warnings,
+        ) {
+            Some(clean) => clean,
+            None => continue,
+        };
+        if let Some(home) = home
+            .as_deref()
+            .filter(|p| p.is_absolute() && *p != Path::new("/"))
+        {
+            omp::rebase_json_value(&mut sanitized, home, Path::new("${HOME}"));
+        }
+        if !sanitized.as_object().is_some_and(Map::is_empty) {
+            captured.insert((*rel).to_string(), sanitized);
+        }
+    }
+    Ok((!captured.is_empty()).then_some(Value::Object(captured)))
+}
+
+fn is_secret_setting_key(name: &str) -> bool {
+    if sensitive_key(name) {
+        return true;
+    }
+    let lower = name.to_ascii_lowercase();
+    let normalized: String = lower
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    [
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "apikey",
+        "privatekey",
+        "credential",
+        "authorization",
+        "cookie",
+        "accesskey",
+        "authkey",
+    ]
+    .iter()
+    .any(|needle| normalized.contains(needle))
+}
+
+fn is_safe_placeholder_only(value: &str) -> bool {
+    !value.starts_with('!')
+        && secret_indirection_references(value, false)
+            .ok()
+            .flatten()
+            .is_some()
+}
+
+fn sanitize_non_secret_json(
+    context: &str,
+    value: &Value,
+    warnings: &mut Vec<String>,
+) -> Option<Value> {
+    match value {
+        Value::Object(map) => {
+            let mut out = Map::new();
+            for (key, child) in map {
+                if is_secret_setting_key(key) {
+                    if let Some(text) = child.as_str() {
+                        if is_safe_placeholder_only(text) {
+                            out.insert(key.clone(), Value::String(text.to_string()));
+                            continue;
+                        }
+                    }
+                    warnings.push(format!(
+                        "omitted secret-like key {key:?} from {context} to keep stack.json secret-free"
+                    ));
+                    continue;
+                }
+                if let Some(clean_child) =
+                    sanitize_non_secret_json(&format!("{context}.{key}"), child, warnings)
+                {
+                    if clean_child.as_object().is_some_and(Map::is_empty) {
+                        continue;
+                    }
+                    out.insert(key.clone(), clean_child);
+                }
+            }
+            (!out.is_empty()).then_some(Value::Object(out))
+        }
+        Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for (idx, item) in items.iter().enumerate() {
+                if let Some(clean_item) =
+                    sanitize_non_secret_json(&format!("{context}[{idx}]"), item, warnings)
+                {
+                    out.push(clean_item);
+                }
+            }
+            Some(Value::Array(out))
+        }
+        Value::String(text) => {
+            if (looks_like_secret_literal(text) || url_has_literal_secret(text))
+                && !is_safe_placeholder_only(text)
+            {
+                warnings.push(format!(
+                    "omitted secret-like value from {context} to keep stack.json secret-free"
+                ));
+                None
+            } else {
+                Some(Value::String(text.clone()))
+            }
+        }
+        other => Some(other.clone()),
+    }
+}
+
+fn validate_non_secret_json(context: &str, value: &Value) -> io::Result<()> {
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map {
+                if is_secret_setting_key(key) {
+                    let ok = child.as_str().is_some_and(is_safe_placeholder_only);
+                    if !ok {
+                        return Err(invalid_data(format!(
+                            "{context} contains secret-like key {key:?} with a non-placeholder value"
+                        )));
+                    }
+                } else {
+                    validate_non_secret_json(&format!("{context}.{key}"), child)?;
+                }
+            }
+            Ok(())
+        }
+        Value::Array(items) => {
+            for (idx, item) in items.iter().enumerate() {
+                validate_non_secret_json(&format!("{context}[{idx}]"), item)?;
+            }
+            Ok(())
+        }
+        Value::String(text) => {
+            if (looks_like_secret_literal(text) || url_has_literal_secret(text))
+                && !is_safe_placeholder_only(text)
+            {
+                return Err(invalid_data(format!(
+                    "{context} contains a secret-like literal"
+                )));
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
 fn capture_plugin_source(
     profile: &str,
     name: &str,
+    dependency: Option<&str>,
+    installed_version: Option<&str>,
+    plugins_dir: &Path,
+    staging: &Path,
+) -> io::Result<PluginSource> {
+    capture_plugin_source_with_component(
+        profile,
+        name,
+        &path_component(name),
+        dependency,
+        installed_version,
+        plugins_dir,
+        staging,
+    )
+}
+
+fn capture_plugin_source_with_component(
+    profile: &str,
+    name: &str,
+    plugin_dir_component: &str,
     dependency: Option<&str>,
     installed_version: Option<&str>,
     plugins_dir: &Path,
@@ -526,7 +1086,7 @@ fn capture_plugin_source(
 
     let relative = PathBuf::from("local-plugins")
         .join(path_component(profile))
-        .join(path_component(name));
+        .join(plugin_dir_component);
     copy_tree(&source, &staging.join(&relative), &source)?;
     Ok(PluginSource::Snapshot {
         path: relative.to_string_lossy().replace('\\', "/"),
@@ -800,7 +1360,7 @@ fn clean_git_source(path: &Path) -> Option<(String, String)> {
 }
 
 fn git_output(path: &Path, args: &[&str]) -> Option<String> {
-    let git = env::var_os("SYNAPSE_GIT_BIN").unwrap_or_else(|| "git".into());
+    let git = omp::resolve_managed_bin("git")?;
     let output = Command::new(git)
         .arg("-C")
         .arg(path)
@@ -930,45 +1490,24 @@ fn excluded_snapshot_entry(name: &std::ffi::OsStr) -> bool {
 
 /// Resolve the Skillshare repo path and git_root from config.yaml without
 /// consulting git — used when origin may not exist yet.
-pub(super) fn skillshare_config_location() -> io::Result<Option<(PathBuf, String)>> {
-    let config_path = env::var_os("SYNAPSE_SKILLSHARE_CONFIG")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            crate::state::config_dir()
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join("skillshare")
-                .join("config.yaml")
-        });
-    let text = match fs::read_to_string(&config_path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
+pub(crate) fn skillshare_config_location() -> io::Result<Option<(PathBuf, String)>> {
+    let home = crate::state::home_dir()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "cannot resolve home directory"))?;
+    let Some(cfg) = omp::load_skillshare_config(&home).map_err(invalid_data)? else {
+        return Ok(None);
     };
-    let config: serde_yaml::Value =
+    let Some(repo) = cfg.git_root else {
+        return Ok(None);
+    };
+    let text = fs::read_to_string(&cfg.config_file)?;
+    let yaml: serde_yaml::Value =
         serde_yaml::from_str(&text).map_err(|error| invalid_data(error.to_string()))?;
-    let git_root = match config.get("git_root") {
+    let git_root = match yaml.get("git_root").filter(|value| !value.is_null()) {
         None => "skills".to_string(),
         Some(value) => value
             .as_str()
             .map(str::to_string)
             .ok_or_else(|| invalid_data("Skillshare git_root must be a string"))?,
-    };
-    if !matches!(git_root.as_str(), "root" | "skills" | "agents" | "extras") {
-        return Err(invalid_data(format!(
-            "unsupported Skillshare git_root {git_root:?}"
-        )));
-    }
-    let config_dir = config_path.parent().unwrap_or_else(|| Path::new("."));
-    let repo = match git_root.as_str() {
-        "root" => config_dir.to_path_buf(),
-        "skills" => {
-            yaml_path(&config, "source", config_dir).unwrap_or_else(|| config_dir.join("skills"))
-        }
-        "agents" => config_dir.join("agents"),
-        "extras" => yaml_path(&config, "extras_source", config_dir)
-            .unwrap_or_else(|| config_dir.join("extras")),
-        _ => unreachable!(),
     };
     Ok(Some((repo, git_root)))
 }
@@ -988,20 +1527,6 @@ fn capture_skillshare() -> io::Result<Option<SkillshareSource>> {
     Ok(skillshare_repository()?.map(|(_, source)| source))
 }
 
-fn yaml_path(config: &serde_yaml::Value, key: &str, base: &Path) -> Option<PathBuf> {
-    config
-        .get(key)
-        .and_then(serde_yaml::Value::as_str)
-        .map(PathBuf::from)
-        .map(|path| {
-            if path.is_absolute() {
-                path
-            } else {
-                base.join(path)
-            }
-        })
-}
-
 fn read_manifest(input: &Path) -> io::Result<StackManifest> {
     let path = input.join(MANIFEST_FILE);
     let metadata = fs::metadata(&path)?;
@@ -1012,24 +1537,32 @@ fn read_manifest(input: &Path) -> io::Result<StackManifest> {
     serde_json::from_str(&text).map_err(|error| invalid_data(error.to_string()))
 }
 
-fn validate_manifest(manifest: &StackManifest) -> io::Result<()> {
+fn validate_manifest(manifest: &StackManifest) -> io::Result<Vec<String>> {
     if manifest.version != STACK_VERSION {
         return Err(invalid_data(format!(
             "unsupported stack version {}; expected {STACK_VERSION}",
             manifest.version
         )));
     }
-    // Detect duplicate MCP across profiles (common copy-paste error in stack.json).
+    if let Some(active) = &manifest.active_profile {
+        if !valid_profile_name(active) {
+            return Err(invalid_data(format!(
+                "invalid active OMP profile {active:?}"
+            )));
+        }
+    }
+    let mut warnings = Vec::new();
+    // Detect duplicate MCP across profiles (common copy-paste issue in stack.json).
     {
         let mut seen_mcp: BTreeMap<String, String> = BTreeMap::new();
         for profile in &manifest.omp_profiles {
             if let Some(mcp) = &profile.mcp {
                 let key = serde_json::to_string(mcp).unwrap_or_default();
                 if let Some(prev) = seen_mcp.get(&key) {
-                    eprintln!(
-                        "warning: profile {:?} has identical MCP to profile {:?} — consider deduping (see examples/stack-optimized.json)",
+                    warnings.push(format!(
+                        "profile {:?} has identical MCP configuration to profile {:?}",
                         profile.name, prev
-                    );
+                    ));
                 } else {
                     seen_mcp.insert(key, profile.name.clone());
                 }
@@ -1074,43 +1607,56 @@ fn validate_manifest(manifest: &StackManifest) -> io::Result<()> {
             }
         }
         if let Some(mcp) = &profile.mcp {
-            let (portable, required_env) = portable_mcp(mcp)?;
+            // Do NOT rewrite paths against this machine's $HOME when validating
+            // a manifest captured on another machine — only validate structure,
+            // secret-freeness, and required_env consistency.
+            let (portable, required_env) = portable_mcp_core(mcp, None, false)?;
             if &portable != mcp || required_env != profile.required_env {
                 return Err(invalid_data(format!(
                     "profile {:?} MCP config is not portable or required_env is stale",
                     profile.name
                 )));
             }
-            // Detect literal env placeholder bugs like "JIRA_URL": "JIRA_URL"
-            // which should be "!printenv JIRA_URL" or similar.
-            if let Some(servers) = mcp.get("mcpServers").and_then(Value::as_object) {
-                for (srv, cfg) in servers {
-                    if let Some(env) = cfg.get("env").and_then(Value::as_object) {
-                        for (k, v) in env {
-                            if let Some(s) = v.as_str() {
-                                if s == k && is_env_var_name(s) {
-                                    eprintln!(
-                                        "warning: profile {:?} MCP server {:?} env {:?} is literal \"{}\" — likely should be \"!printenv {}\" or \"!cat ...\"",
-                                        profile.name, srv, k, s, s
-                                    );
-                                }
-                                // Detect SONAR_TOKEN vs SONARQUBE_TOKEN mismatch
-                                if k == "SONARQUBE_TOKEN" && s == "!printenv SONAR_TOKEN" {
-                                    eprintln!(
-                                        "warning: profile {:?} MCP server {:?} SONARQUBE_TOKEN uses SONAR_TOKEN; required_env expects SONARQUBE_TOKEN — mismatch",
-                                        profile.name, srv
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-            }
         } else if !profile.required_env.is_empty() {
             return Err(invalid_data(format!(
                 "profile {:?} has required_env without MCP config",
                 profile.name
             )));
+        }
+        if let Some(settings) = &profile.settings {
+            let map = settings.as_object().ok_or_else(|| {
+                invalid_data(format!(
+                    "profile {:?} settings must be a JSON object",
+                    profile.name
+                ))
+            })?;
+            for (rel, content) in map {
+                if !PROFILE_SETTINGS_FILES.contains(&rel.as_str()) {
+                    return Err(invalid_data(format!(
+                        "profile {:?} settings contains unsupported file {rel:?}",
+                        profile.name
+                    )));
+                }
+                validate_non_secret_json(
+                    &format!("profile {:?} settings.{rel}", profile.name),
+                    content,
+                )?;
+            }
+        }
+        if let Some(plugin_settings) = &profile.plugin_settings {
+            let map = plugin_settings.as_object().ok_or_else(|| {
+                invalid_data(format!(
+                    "profile {:?} plugin_settings must be a JSON object",
+                    profile.name
+                ))
+            })?;
+            for (plugin_name, content) in map {
+                validate_plugin_name(plugin_name)?;
+                validate_non_secret_json(
+                    &format!("profile {:?} plugin_settings.{plugin_name}", profile.name),
+                    content,
+                )?;
+            }
         }
     }
     if let Some(skillshare) = &manifest.skillshare {
@@ -1122,7 +1668,7 @@ fn validate_manifest(manifest: &StackManifest) -> io::Result<()> {
             return Err(invalid_data("invalid Skillshare git_root"));
         }
     }
-    Ok(())
+    Ok(warnings)
 }
 
 fn validate_skillshare_preflight(manifest: &StackManifest) -> io::Result<()> {
@@ -1144,99 +1690,201 @@ fn validate_skillshare_preflight(manifest: &StackManifest) -> io::Result<()> {
     Ok(())
 }
 
-fn restore_from(input: &Path, manifest: &StackManifest, force: bool) -> io::Result<()> {
-    // Preflight: ensure required runtimes are present before attempting
-    // plugin installs that would otherwise fail with opaque "No such file".
-    // These checks are skipped in tests (which mock OMP/skillshare).
-    #[cfg(not(test))]
-    {
-        if let crate::nix::NixStatus::Missing = crate::nix::detect() {
-            return Err(io::Error::new(
+struct RestorePreflight {
+    omp_bin: Option<PathBuf>,
+    bun_bin: Option<PathBuf>,
+    skillshare_bin: Option<PathBuf>,
+    warnings: Vec<String>,
+}
+
+fn preflight_restore(
+    input: &Path,
+    manifest: &StackManifest,
+    force: bool,
+) -> io::Result<RestorePreflight> {
+    validate_skillshare_preflight(manifest)?;
+
+    let home = crate::state::home_dir().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::NotFound, "cannot resolve OMP data directory")
+    })?;
+    let omp_root = omp::resolve_omp_root(&home);
+    let agent_override = omp::coding_agent_dir_override(&home);
+
+    let needs_omp = manifest
+        .omp_profiles
+        .iter()
+        .any(|profile| !profile.plugins.is_empty());
+    let omp_bin = if needs_omp {
+        let resolved = omp::resolve_managed_bin("omp").ok_or_else(|| {
+            io::Error::new(
                 io::ErrorKind::NotFound,
-                "Nix not found — install Nix via https://install.determinate.systems/nix then run `synapse install` to get OMP/herdr/skillshare",
-            ));
-        }
-        // OMP must be resolvable for plugin restores; otherwise `omp plugin install`
-        // fails with ENOENT. Check explicitly so the error is actionable.
-        let has_which = |bin: &str| {
-            std::process::Command::new("which")
-                .arg(bin)
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false)
-        };
-        let omp_bin = std::env::var_os("SYNAPSE_OMP_BIN")
-            .map(std::path::PathBuf::from)
-            .filter(|p| p.exists())
-            .or_else(|| {
-                if has_which("omp") {
-                    Some(std::path::PathBuf::from("omp"))
-                } else {
-                    None
-                }
-            })
-            .or_else(|| {
-                // Also check the Nix profile bin
-                let home = std::env::var_os("HOME").map(std::path::PathBuf::from)?;
-                let p = home.join(".local/share/synapse/profile/bin/omp");
-                if p.is_file() {
-                    Some(p)
-                } else {
-                    None
-                }
-            });
-        let has_omp = omp_bin.is_some() || omp_root().map(|p| p.exists()).unwrap_or(false);
-        if !has_omp {
-            // Check if any profile actually needs OMP (has plugins)
-            let needs_omp = manifest.omp_profiles.iter().any(|p| !p.plugins.is_empty());
-            if needs_omp {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "OMP not found — run `synapse install` to install OMP (requires Nix) before `stack restore`",
-                ));
-            }
-        }
-        // Validate MCP commands are at least present or warn (non-fatal, but helpful)
-        for profile in &manifest.omp_profiles {
-            if let Some(mcp) = &profile.mcp {
-                if let Some(servers) = mcp.get("mcpServers").and_then(|v| v.as_object()) {
-                    for (name, srv) in servers {
-                        if let Some(cmd) = srv.get("command").and_then(|v| v.as_str()) {
-                            // Skip placeholders like "${HOME}" and docker
-                            if cmd.contains("${HOME}") || cmd == "docker" {
-                                continue;
-                            }
-                            let found = has_which(cmd) || std::path::Path::new(cmd).exists();
-                            if !found {
-                                eprintln!(
-                                    "warning: MCP server {:?} command {:?} not found on PATH — install it before using profile {:?}",
-                                    name, cmd, profile.name
-                                );
-                            }
-                        }
+                "OMP binary not found — run `synapse install` to install OMP before `stack restore`",
+            )
+        })?;
+        Some(resolved)
+    } else {
+        None
+    };
+
+    let mut needs_bun = false;
+    let canonical_input = fs::canonicalize(input).ok();
+    for profile in &manifest.omp_profiles {
+        for plugin in &profile.plugins {
+            if let PluginSource::Snapshot { path } = &plugin.source {
+                let source = fs::canonicalize(input.join(path)).map_err(|error| {
+                    io::Error::new(
+                        error.kind(),
+                        format!("plugin snapshot {path:?} is missing or unreadable: {error}"),
+                    )
+                })?;
+                if let Some(root) = &canonical_input {
+                    if !source.starts_with(root) {
+                        return Err(invalid_data(format!(
+                            "plugin snapshot {path:?} escapes the stack directory"
+                        )));
                     }
+                }
+                if snapshot_has_dependencies(&source)? {
+                    needs_bun = true;
                 }
             }
         }
     }
 
-    let omp_root = omp_root()?;
+    let bun_bin = if needs_bun {
+        let resolved = omp::resolve_managed_bin("bun").ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "Bun binary not found — install Bun before restoring local plugins with dependencies",
+            )
+        })?;
+        Some(resolved)
+    } else {
+        None
+    };
+
+    let skillshare_bin = if manifest.skillshare.is_some() {
+        let ss = omp::resolve_managed_bin("skillshare").ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "Skillshare binary not found — run `synapse install` to install Skillshare before `stack restore`",
+            )
+        })?;
+        if omp::resolve_managed_bin("git").is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "Git binary not found — install Git before restoring a Skillshare stack",
+            ));
+        }
+        Some(ss)
+    } else {
+        None
+    };
+
+    let mut warnings = Vec::new();
+    for profile in &manifest.omp_profiles {
+        if let Some(mcp) = &profile.mcp {
+            let root = profile_root(&omp_root, &profile.name);
+            let is_default = profile.name == DEFAULT_PROFILE;
+            let agent_dir = profile_agent_dir(&root, is_default, agent_override.as_deref());
+            let mcp_path = agent_dir.join("mcp.json");
+            let existing = read_json_optional(&mcp_path)?;
+            merge_mcp(existing.as_ref(), mcp, force)?;
+
+            for dep in omp::inspect_mcp_dependencies(&profile.name, mcp) {
+                if dep.name.contains("${HOME}") || dep.name == "docker" {
+                    continue;
+                }
+                if !dep.available {
+                    warnings.push(format!(
+                        "MCP server {:?} command {:?} not found on PATH — install it before using profile {:?}",
+                        dep.source, dep.name, profile.name
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(RestorePreflight {
+        omp_bin,
+        bun_bin,
+        skillshare_bin,
+        warnings,
+    })
+}
+
+#[cfg(test)]
+fn restore_from(input: &Path, manifest: &StackManifest, force: bool) -> io::Result<()> {
+    let preflight = preflight_restore(input, manifest, force)?;
+    restore_from_preflighted(input, manifest, force, &preflight)
+}
+
+fn restore_from_preflighted(
+    input: &Path,
+    manifest: &StackManifest,
+    force: bool,
+    preflight: &RestorePreflight,
+) -> io::Result<()> {
+    let home = crate::state::home_dir().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::NotFound, "cannot resolve OMP data directory")
+    })?;
+    let omp_root = omp::resolve_omp_root(&home);
+    let agent_override = omp::coding_agent_dir_override(&home);
+
     for profile in &manifest.omp_profiles {
         let root = profile_root(&omp_root, &profile.name);
+        let is_default = profile.name == DEFAULT_PROFILE;
+        let agent_dir = profile_agent_dir(&root, is_default, agent_override.as_deref());
         let plugins_dir = root.join("plugins");
-        fs::create_dir_all(&plugins_dir)?;
+
+        if !profile.plugins.is_empty() || profile.plugin_settings.is_some() {
+            fs::create_dir_all(&plugins_dir)?;
+        }
+        let plugin_names: Vec<&str> = profile.plugins.iter().map(|p| p.name.as_str()).collect();
+        let plugin_path_map = disambiguated_path_components(&plugin_names);
+
         for plugin in &profile.plugins {
             if !plugin_is_current(&plugins_dir, plugin)? {
-                restore_plugin(input, &profile.name, plugin)?;
+                let omp_bin = preflight.omp_bin.as_deref().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::NotFound, "OMP binary not found")
+                })?;
+                let dir_component = plugin_path_map
+                    .get(&plugin.name)
+                    .map(String::as_str)
+                    .unwrap_or(&plugin.name);
+                restore_plugin_with_bins(
+                    input,
+                    &profile.name,
+                    plugin,
+                    dir_component,
+                    omp_bin,
+                    preflight.bun_bin.as_deref(),
+                )?;
             }
             apply_plugin_state(&plugins_dir, plugin)?;
         }
+        if let Some(plugin_settings) = &profile.plugin_settings {
+            apply_plugin_settings(&plugins_dir, plugin_settings)?;
+        }
+        if let Some(settings) = &profile.settings {
+            restore_profile_settings(&root, &agent_dir, &home, settings)?;
+        }
         if let Some(mcp) = &profile.mcp {
-            restore_mcp(&root.join("agent").join("mcp.json"), mcp, force)?;
+            restore_mcp(&agent_dir.join("mcp.json"), mcp, force)?;
         }
     }
+    if let Some(active) = &manifest.active_profile {
+        write_text_atomic(&omp_root.join("active-profile"), &format!("{active}\n"))?;
+    }
     if let Some(skillshare) = &manifest.skillshare {
-        restore_skillshare(skillshare)?;
+        let skillshare_bin = preflight
+            .skillshare_bin
+            .clone()
+            .or_else(|| omp::resolve_managed_bin("skillshare"))
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "Skillshare binary not found")
+            })?;
+        restore_skillshare(skillshare, &skillshare_bin)?;
     }
     Ok(())
 }
@@ -1263,8 +1911,30 @@ fn plugin_is_current(plugins_dir: &Path, plugin: &PortablePlugin) -> io::Result<
     Ok(lock_current && package_current)
 }
 
+#[cfg(test)]
 fn restore_plugin(input: &Path, profile: &str, plugin: &PortablePlugin) -> io::Result<()> {
-    let mut command = omp_command(profile);
+    let omp_bin = omp::resolve_managed_bin("omp")
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "OMP binary not found"))?;
+    let bun_bin = omp::resolve_managed_bin("bun");
+    restore_plugin_with_bins(
+        input,
+        profile,
+        plugin,
+        &path_component(&plugin.name),
+        &omp_bin,
+        bun_bin.as_deref(),
+    )
+}
+
+fn restore_plugin_with_bins(
+    input: &Path,
+    profile: &str,
+    plugin: &PortablePlugin,
+    plugin_dir_component: &str,
+    omp_bin: &Path,
+    bun_bin: Option<&Path>,
+) -> io::Result<()> {
+    let mut command = omp_command(omp_bin, profile);
     command.arg("plugin");
     match &plugin.source {
         PluginSource::Package { spec } => {
@@ -1282,12 +1952,13 @@ fn restore_plugin(input: &Path, profile: &str, plugin: &PortablePlugin) -> io::R
                     "plugin snapshot {path:?} escapes the stack directory"
                 )));
             }
-            let destination = crate::state::config_dir()
+            let destination = crate::state::try_config_dir()
+                .map_err(io::Error::other)?
                 .join("restored-plugins")
                 .join(path_component(profile))
-                .join(path_component(&plugin.name));
+                .join(plugin_dir_component);
             replace_tree(&source, &destination)?;
-            install_local_dependencies(&destination, profile)?;
+            install_local_dependencies(&destination, profile, bun_bin)?;
             command.arg("link").arg(destination);
         }
     }
@@ -1309,11 +1980,18 @@ fn restore_plugin(input: &Path, profile: &str, plugin: &PortablePlugin) -> io::R
     Ok(())
 }
 
-fn install_local_dependencies(path: &Path, profile: &str) -> io::Result<()> {
+fn install_local_dependencies(
+    path: &Path,
+    profile: &str,
+    bun_bin: Option<&Path>,
+) -> io::Result<()> {
     if !snapshot_has_dependencies(path)? {
         return Ok(());
     }
-    let bun = env::var_os("SYNAPSE_BUN_BIN").unwrap_or_else(|| "bun".into());
+    let bun = bun_bin
+        .map(PathBuf::from)
+        .or_else(|| omp::resolve_managed_bin("bun"))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Bun binary not found"))?;
     let mut command = Command::new(bun);
     command.arg("install");
     if path.join("bun.lock").is_file() || path.join("bun.lockb").is_file() {
@@ -1365,6 +2043,123 @@ fn apply_plugin_state(plugins_dir: &Path, plugin: &PortablePlugin) -> io::Result
     write_json_value(&path, &lock)
 }
 
+fn apply_plugin_settings(plugins_dir: &Path, plugin_settings: &Value) -> io::Result<()> {
+    let Some(incoming) = plugin_settings.as_object() else {
+        return Ok(());
+    };
+    let path = plugins_dir.join("omp-plugins.lock.json");
+    let mut lock = read_json_optional(&path)?.unwrap_or_else(|| {
+        serde_json::json!({
+            "plugins": {},
+            "settings": {}
+        })
+    });
+    let home = crate::state::home_dir();
+    let settings = lock
+        .as_object_mut()
+        .ok_or_else(|| invalid_data("OMP plugin lock must be an object"))?
+        .entry("settings")
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .ok_or_else(|| invalid_data("OMP plugin lock settings must be an object"))?;
+    for (plugin_name, val) in incoming {
+        let mut restored = val.clone();
+        if let Some(home) = home.as_deref().filter(|p| p.is_absolute()) {
+            omp::rebase_json_value(&mut restored, Path::new("${HOME}"), home);
+        }
+        match (
+            settings.get_mut(plugin_name).and_then(Value::as_object_mut),
+            restored.as_object(),
+        ) {
+            (Some(existing_obj), Some(new_obj)) => {
+                for (k, v) in new_obj {
+                    existing_obj.insert(k.clone(), v.clone());
+                }
+            }
+            _ => {
+                settings.insert(plugin_name.clone(), restored);
+            }
+        }
+    }
+    write_json_value(&path, &lock)
+}
+
+fn merge_json_values(existing: &mut Value, incoming: Value) {
+    match (existing, incoming) {
+        (Value::Object(existing_map), Value::Object(incoming_map)) => {
+            for (k, v) in incoming_map {
+                match existing_map.get_mut(&k) {
+                    Some(slot) if slot.is_object() && v.is_object() => {
+                        merge_json_values(slot, v);
+                    }
+                    _ => {
+                        existing_map.insert(k, v);
+                    }
+                }
+            }
+        }
+        (slot, incoming) => {
+            *slot = incoming;
+        }
+    }
+}
+
+fn read_yaml_optional(path: &Path) -> io::Result<Option<Value>> {
+    match fs::read_to_string(path) {
+        Ok(text) => {
+            let parsed: Value =
+                serde_yaml::from_str(&text).map_err(|error| invalid_data(error.to_string()))?;
+            Ok(Some(parsed))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn restore_profile_settings(
+    root: &Path,
+    agent_dir: &Path,
+    home: &Path,
+    settings: &Value,
+) -> io::Result<()> {
+    let Some(files) = settings.as_object() else {
+        return Ok(());
+    };
+    for (rel, val) in files {
+        let Some(dest) = profile_settings_file_path(root, agent_dir, rel) else {
+            return Err(invalid_data(format!(
+                "unsupported profile settings file {rel:?}"
+            )));
+        };
+        let mut restored = val.clone();
+        if home.is_absolute() {
+            omp::rebase_json_value(&mut restored, Path::new("${HOME}"), home);
+        }
+        if rel.ends_with(".json") {
+            let final_val = match read_json_optional(&dest)? {
+                Some(mut existing) => {
+                    merge_json_values(&mut existing, restored);
+                    existing
+                }
+                None => restored,
+            };
+            write_json_value(&dest, &final_val)?;
+        } else {
+            let final_val = match read_yaml_optional(&dest)? {
+                Some(mut existing) => {
+                    merge_json_values(&mut existing, restored);
+                    existing
+                }
+                None => restored,
+            };
+            let yaml = serde_yaml::to_string(&final_val)
+                .map_err(|error| invalid_data(error.to_string()))?;
+            write_text_atomic(&dest, &yaml)?;
+        }
+    }
+    Ok(())
+}
+
 fn restore_mcp(path: &Path, portable: &Value, force: bool) -> io::Result<()> {
     let existing = read_json_optional(path)?;
     let merged = merge_mcp(existing.as_ref(), portable, force)?;
@@ -1378,7 +2173,12 @@ fn restore_mcp(path: &Path, portable: &Value, force: bool) -> io::Result<()> {
             ));
             if !backup.exists() {
                 fs::create_dir_all(path.parent().unwrap_or_else(|| Path::new(".")))?;
-                fs::copy(path, backup)?;
+                fs::copy(path, &backup)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&backup, fs::Permissions::from_mode(0o600))?;
+                }
             }
         }
     }
@@ -1460,13 +2260,12 @@ fn merge_mcp(existing: Option<&Value>, portable: &Value, force: bool) -> io::Res
     Ok(merged)
 }
 
-fn restore_skillshare(source: &SkillshareSource) -> io::Result<()> {
+fn restore_skillshare(source: &SkillshareSource, binary: &Path) -> io::Result<()> {
     ensure_skillshare_repository(&source.remote, &source.git_root)?;
-    let binary = env::var_os("SYNAPSE_SKILLSHARE_BIN").unwrap_or_else(|| "skillshare".into());
     // Targets are wired only here, after --trust: the pre-trust bootstrap
     // runs `skillshare init --no-targets` so remote skills cannot sync into
     // AI tools before review. Discover this machine's tools, then sync.
-    let status = Command::new(&binary)
+    let status = Command::new(binary)
         .args(["init", "--discover"])
         .status()
         .map_err(|error| {
@@ -1537,7 +2336,12 @@ fn ensure_skillshare_repository(remote: &str, git_root: &str) -> io::Result<()> 
         return Ok(());
     }
 
-    let binary = env::var_os("SYNAPSE_SKILLSHARE_BIN").unwrap_or_else(|| "skillshare".into());
+    let binary = omp::resolve_managed_bin("skillshare").ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "Skillshare binary not found — run `synapse install` to install Skillshare",
+        )
+    })?;
     // `--remote` would trigger skillshare's own pull/firstSync paths, which
     // honor neither --git-root nor the pre-trust boundary. Initialize the
     // repo ourselves and attach origin with plain git instead.
@@ -1612,8 +2416,13 @@ fn fetch_skillshare_remote(repo: &Path) -> io::Result<()> {
     }
     // Whole-tree checkout overwrites worktree files; refuse rather than
     // destroy uncommitted or untracked local work before --trust consent.
-    // Committed work stays recoverable through HEAD.
-    let dirty = git_output(repo, &["status", "--porcelain"]).unwrap_or_default();
+    // Fail closed if `git status` itself errors instead of treating errors as clean.
+    let dirty = git_output(repo, &["status", "--porcelain"]).ok_or_else(|| {
+        io::Error::other(format!(
+            "failed to check git status in Skillshare repository {}; refusing to overwrite local files",
+            repo.display()
+        ))
+    })?;
     if !dirty.is_empty() {
         return Err(io::Error::other(
             "Skillshare repository has uncommitted changes; commit or stash them before restoring remote content",
@@ -1707,7 +2516,8 @@ fn is_scaffold_head(repo: &Path) -> bool {
 }
 
 fn git_run(repo: &Path, args: &[&str]) -> io::Result<()> {
-    let git = env::var_os("SYNAPSE_GIT_BIN").unwrap_or_else(|| "git".into());
+    let git = omp::resolve_managed_bin("git")
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "git binary not found"))?;
     let status = Command::new(git)
         .arg("-C")
         .arg(repo)
@@ -1734,31 +2544,14 @@ fn git_run(repo: &Path, args: &[&str]) -> io::Result<()> {
     }
 }
 
-fn omp_command(profile: &str) -> Command {
-    let binary = env::var_os("SYNAPSE_OMP_BIN").unwrap_or_else(|| "omp".into());
-    let mut command = Command::new(binary);
+fn omp_command(omp_bin: &Path, profile: &str) -> Command {
+    let mut command = Command::new(omp_bin);
     if profile == DEFAULT_PROFILE {
         command.env_remove("OMP_PROFILE").env_remove("PI_PROFILE");
     } else {
         command.env("OMP_PROFILE", profile);
     }
     command
-}
-
-pub(super) fn omp_root() -> io::Result<PathBuf> {
-    if let Some(path) = env::var_os("SYNAPSE_OMP_DIR").map(PathBuf::from) {
-        return Ok(path);
-    }
-    if let Some(path) = env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .map(|path| path.join("omp"))
-        .filter(|path| path.exists())
-    {
-        return Ok(path);
-    }
-    crate::state::home_dir()
-        .map(|home| home.join(".omp"))
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "cannot resolve OMP data directory"))
 }
 
 fn profile_root(omp_root: &Path, profile: &str) -> PathBuf {
@@ -1769,27 +2562,66 @@ fn profile_root(omp_root: &Path, profile: &str) -> PathBuf {
     }
 }
 
+fn profile_agent_dir(root: &Path, is_default: bool, agent_override: Option<&Path>) -> PathBuf {
+    if is_default {
+        if let Some(override_dir) = agent_override {
+            return override_dir.to_path_buf();
+        }
+    }
+    root.join("agent")
+}
+
+fn unique_sibling_path(parent: &Path, prefix: &str) -> PathBuf {
+    let pid = std::process::id();
+    loop {
+        let seq = SIBLING_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!("{prefix}-{pid}-{seq}"));
+        if fs::symlink_metadata(&candidate).is_err() {
+            return candidate;
+        }
+    }
+}
+
 fn replace_tree(source: &Path, destination: &Path) -> io::Result<()> {
     let parent = destination
         .parent()
+        .filter(|path| !path.as_os_str().is_empty())
         .ok_or_else(|| invalid_input("restored plugin destination has no parent"))?;
     fs::create_dir_all(parent)?;
-    let staging = parent.join(format!(
-        ".{}.tmp-{}",
-        destination
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("plugin"),
-        std::process::id()
-    ));
-    if staging.exists() {
-        fs::remove_dir_all(&staging)?;
+    let base = destination
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("plugin");
+    let staging = tempfile::Builder::new()
+        .prefix(&format!(".{base}.tmp-"))
+        .tempdir_in(parent)?;
+    copy_tree(source, staging.path(), source)?;
+
+    if fs::symlink_metadata(destination).is_ok() {
+        let backup = unique_sibling_path(parent, &format!(".{base}.prev"));
+        fs::rename(destination, &backup)?;
+        let staging_path = staging.keep();
+        if let Err(error) = fs::rename(&staging_path, destination) {
+            let _ = fs::rename(&backup, destination);
+            let _ = fs::remove_dir_all(&staging_path);
+            return Err(error);
+        }
+        if fs::symlink_metadata(&backup)
+            .map(|meta| meta.is_dir())
+            .unwrap_or(false)
+        {
+            fs::remove_dir_all(&backup)?;
+        } else {
+            fs::remove_file(&backup)?;
+        }
+    } else {
+        let staging_path = staging.keep();
+        if let Err(error) = fs::rename(&staging_path, destination) {
+            let _ = fs::remove_dir_all(&staging_path);
+            return Err(error);
+        }
     }
-    copy_tree(source, &staging, source)?;
-    if destination.exists() {
-        fs::remove_dir_all(destination)?;
-    }
-    fs::rename(staging, destination)
+    Ok(())
 }
 
 fn read_json_optional(path: &Path) -> io::Result<Option<Value>> {
@@ -1822,36 +2654,58 @@ fn string_map(value: Option<&Value>) -> io::Result<BTreeMap<String, String>> {
 
 fn write_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
     let json = serde_json::to_value(value).map_err(|error| invalid_data(error.to_string()))?;
-    write_json_value(path, &json)
+    let bytes =
+        serde_json::to_vec_pretty(&json).map_err(|error| invalid_data(error.to_string()))?;
+    let mut payload = Vec::with_capacity(bytes.len() + 1);
+    payload.extend_from_slice(&bytes);
+    payload.push(b'\n');
+    write_bytes_atomic_with_mode(path, &payload, 0o644)
 }
 
 fn write_json_value(path: &Path, value: &Value) -> io::Result<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| invalid_input("JSON destination has no parent"))?;
-    fs::create_dir_all(parent)?;
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| invalid_input("JSON destination has no file name"))?;
-    let temporary = parent.join(format!(".{file_name}.tmp-{}", std::process::id()));
     let bytes =
         serde_json::to_vec_pretty(value).map_err(|error| invalid_data(error.to_string()))?;
-    let mut file = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(&temporary)?;
+    let mut payload = Vec::with_capacity(bytes.len() + 1);
+    payload.extend_from_slice(&bytes);
+    payload.push(b'\n');
+    write_bytes_atomic(path, &payload)
+}
+
+fn write_text_atomic(path: &Path, text: &str) -> io::Result<()> {
+    write_bytes_atomic(path, text.as_bytes())
+}
+
+fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path)
+            .map(|m| m.permissions().mode() & 0o600)
+            .unwrap_or(0o600)
+    };
+    #[cfg(not(unix))]
+    let mode = 0o600;
+    write_bytes_atomic_with_mode(path, bytes, mode)
+}
+
+fn write_bytes_atomic_with_mode(path: &Path, bytes: &[u8], _mode: u32) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| invalid_input("destination has no parent"))?;
+    fs::create_dir_all(parent)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(bytes)?;
+    tmp.flush()?;
+    tmp.as_file().sync_all()?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        tmp.as_file()
+            .set_permissions(fs::Permissions::from_mode(_mode))?;
     }
-    file.write_all(&bytes)?;
-    file.write_all(b"\n")?;
-    file.flush()?;
-    file.sync_all()?;
-    fs::rename(temporary, path)
+    tmp.persist(path).map_err(|error| error.error)?;
+    Ok(())
 }
 
 fn validate_plugin_name(name: &str) -> io::Result<()> {
@@ -1876,15 +2730,6 @@ fn valid_profile_name(name: &str) -> bool {
             && name
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
-}
-
-fn is_env_var_name(s: &str) -> bool {
-    // Env var names are typically UPPER_SNAKE like JIRA_URL, SONARQUBE_TOKEN
-    !s.is_empty()
-        && s.len() <= 64
-        && s.chars()
-            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
-        && s.chars().next().is_some_and(|c| c.is_ascii_uppercase())
 }
 
 fn validate_relative_path(path: &Path) -> io::Result<()> {
@@ -1917,20 +2762,48 @@ fn validate_remote(remote: &str) -> io::Result<()> {
     if remote.chars().any(char::is_whitespace) {
         return Err(invalid_data("Git remote cannot contain whitespace"));
     }
-    if remote
-        .split_once("://")
-        .and_then(|(_, remainder)| remainder.split('/').next())
-        .is_some_and(|authority| authority.contains('@'))
-    {
-        return Err(invalid_data(
-            "Git remote contains embedded credentials; use SSH or a credential helper",
-        ));
+    if let Some((scheme, remainder)) = remote.split_once("://") {
+        let authority = remainder.split(['/', '?', '#']).next().unwrap_or_default();
+        if let Some((userinfo, host)) = authority.rsplit_once('@') {
+            let ssh_scheme =
+                scheme.eq_ignore_ascii_case("ssh") || scheme.eq_ignore_ascii_case("git+ssh");
+            if !ssh_scheme
+                || userinfo.is_empty()
+                || userinfo.contains(':')
+                || userinfo.contains('@')
+                || host.is_empty()
+            {
+                return Err(invalid_data(
+                    "Git remote contains embedded credentials; use SSH or a credential helper",
+                ));
+            }
+        }
+    } else {
+        let authority = remote.split('/').next().unwrap_or(remote);
+        if let Some((userinfo, _)) = authority.split_once('@') {
+            if userinfo.contains(':') {
+                return Err(invalid_data(
+                    "Git remote contains embedded credentials; use SSH or a credential helper",
+                ));
+            }
+        }
     }
     Ok(())
 }
 
 fn valid_revision(revision: &str) -> bool {
     matches!(revision.len(), 40 | 64) && revision.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn short_stable_hash(value: &str) -> String {
+    // 64-bit FNV-1a folded to 32-bit hex for deterministic cross-platform disambiguation.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in value.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let folded = (hash ^ (hash >> 32)) as u32;
+    format!("{folded:08x}")
 }
 
 fn path_component(value: &str) -> String {
@@ -1953,24 +2826,61 @@ fn path_component(value: &str) -> String {
     }
 }
 
+fn disambiguated_path_components(names: &[&str]) -> BTreeMap<String, String> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for &name in names {
+        *counts.entry(path_component(name)).or_insert(0) += 1;
+    }
+    let mut out = BTreeMap::new();
+    for &name in names {
+        let base = path_component(name);
+        let final_name = if counts.get(&base).copied().unwrap_or(0) > 1 {
+            format!("{base}-{}", short_stable_hash(name))
+        } else {
+            base
+        };
+        out.insert(name.to_string(), final_name);
+    }
+    out
+}
+
+fn disambiguated_env_components(names: &[&str]) -> BTreeMap<String, String> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for &name in names {
+        *counts.entry(env_component(name)).or_insert(0) += 1;
+    }
+    let mut out = BTreeMap::new();
+    for &name in names {
+        let base = env_component(name);
+        let final_name = if counts.get(&base).copied().unwrap_or(0) > 1 {
+            format!("{base}_{}", short_stable_hash(name).to_ascii_uppercase())
+        } else {
+            base
+        };
+        out.insert(name.to_string(), final_name);
+    }
+    out
+}
+
 fn invalid_input(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
 }
 
 fn portable_mcp(input: &Value) -> io::Result<(Value, Vec<String>)> {
-    portable_mcp_inner(input, None)
+    portable_mcp_core(input, None, true)
 }
 
 fn portable_mcp_with_secrets(
     input: &Value,
     secret_values: &mut BTreeMap<String, String>,
 ) -> io::Result<(Value, Vec<String>)> {
-    portable_mcp_inner(input, Some(secret_values))
+    portable_mcp_core(input, Some(secret_values), true)
 }
 
-fn portable_mcp_inner(
+fn portable_mcp_core(
     input: &Value,
     mut secret_values: Option<&mut BTreeMap<String, String>>,
+    rewrite_home: bool,
 ) -> io::Result<(Value, Vec<String>)> {
     let mut portable = input.clone();
     let mut required_env = BTreeSet::new();
@@ -2003,6 +2913,10 @@ fn portable_mcp_inner(
             .and_then(Value::as_object_mut)
             .ok_or_else(|| invalid_data("MCP config must contain an mcpServers object"))?;
 
+        let server_names: Vec<String> = servers.keys().cloned().collect();
+        let server_name_refs: Vec<&str> = server_names.iter().map(String::as_str).collect();
+        let server_env_tags = disambiguated_env_components(&server_name_refs);
+
         for (server_name, server) in servers {
             let Some(server) = server.as_object_mut() else {
                 return Err(invalid_data(format!(
@@ -2029,9 +2943,15 @@ fn portable_mcp_inner(
             )?;
             validate_mcp_server_shape(server_name, server)?;
 
+            let server_tag = server_env_tags
+                .get(server_name)
+                .map(String::as_str)
+                .unwrap_or_else(|| server_name.as_str());
+
             if let Some(env) = server.get_mut("env") {
                 sanitize_env(
                     server_name,
+                    server_tag,
                     env,
                     &mut required_env,
                     secret_values.as_deref_mut(),
@@ -2040,6 +2960,7 @@ fn portable_mcp_inner(
             if let Some(headers) = server.get_mut("headers") {
                 sanitize_headers(
                     server_name,
+                    server_tag,
                     headers,
                     &mut required_env,
                     secret_values.as_deref_mut(),
@@ -2055,6 +2976,7 @@ fn portable_mcp_inner(
                 if let Some(value) = server.get_mut(field) {
                     sanitize_secret_fields(
                         server_name,
+                        server_tag,
                         &[field.to_string()],
                         value,
                         &mut required_env,
@@ -2062,7 +2984,7 @@ fn portable_mcp_inner(
                     )?;
                 }
             }
-            reject_unhandled_secrets(server_name, server)?;
+            reject_unhandled_secrets(server_name, server_tag, server)?;
             collect_environment_references(
                 &Value::Object(server.clone()),
                 &mut required_env,
@@ -2071,11 +2993,12 @@ fn portable_mcp_inner(
         }
     }
 
-    if let Some(home) = crate::state::home_dir()
-        .and_then(|path| path.to_str().map(str::to_string))
-        .filter(|path| path.starts_with('/') && path != "/")
-    {
-        rewrite_home_paths(&mut portable, &home);
+    if rewrite_home {
+        if let Some(home) =
+            crate::state::home_dir().filter(|path| path.is_absolute() && *path != Path::new("/"))
+        {
+            omp::rebase_json_value(&mut portable, &home, Path::new("${HOME}"));
+        }
     }
     required_env.remove("HOME");
     Ok((portable, required_env.into_iter().collect()))
@@ -2199,7 +3122,17 @@ fn collect_environment_references(
             }
         }
         Value::String(text) => {
-            if let Some(references) = indirection_references(text)? {
+            if text.starts_with('!') {
+                if let Ok(argv) = parse_secret_command(text) {
+                    if argv[0] == "printenv" {
+                        record_environment_value(
+                            &argv[1],
+                            required_env,
+                            secret_values.as_deref_mut(),
+                        )?;
+                    }
+                }
+            } else if let Some(references) = indirection_references(text)? {
                 for name in references {
                     record_environment_value(&name, required_env, secret_values.as_deref_mut())?;
                 }
@@ -2210,28 +3143,26 @@ fn collect_environment_references(
     Ok(())
 }
 
-pub(super) fn capture_mcp_environment(
+pub(crate) fn capture_mcp_environment(
     root: &Path,
     agent_override: Option<&Path>,
 ) -> io::Result<BTreeMap<String, String>> {
-    let mut profiles = vec![root.join("agent")];
+    let discovered = omp::discover_profiles(root).map_err(io::Error::other)?;
+    let mut agent_dirs: Vec<PathBuf> = discovered
+        .into_iter()
+        .map(|entry| entry.path.join("agent"))
+        .collect();
     if let Some(agent) = agent_override {
-        profiles.push(agent.to_path_buf());
-    }
-    let profiles_dir = root.join("profiles");
-    if profiles_dir.is_dir() {
-        for entry in fs::read_dir(profiles_dir)? {
-            let entry = entry?;
-            if entry.file_type()?.is_dir() {
-                profiles.push(entry.path().join("agent"));
-            }
+        let override_buf = agent.to_path_buf();
+        if !agent_dirs.contains(&override_buf) {
+            agent_dirs.push(override_buf);
         }
     }
 
     let mut required = BTreeSet::new();
     let mut values = BTreeMap::new();
-    for profile in profiles {
-        let Some(mcp) = read_json_optional(&profile.join("mcp.json"))? else {
+    for agent_dir in agent_dirs {
+        let Some(mcp) = read_json_optional(&agent_dir.join("mcp.json"))? else {
             continue;
         };
         collect_environment_references(&mcp, &mut required, Some(&mut values))?;
@@ -2243,52 +3174,28 @@ pub(super) fn capture_mcp_environment(
                     &mut required,
                     Some(&mut values),
                 )?;
+                if let Some(env_map) = server.get("env").and_then(Value::as_object) {
+                    for (env_key, env_val) in env_map {
+                        let Some(text) = env_val.as_str() else {
+                            continue;
+                        };
+                        if text.starts_with('!') || text.contains("${") || !valid_env_name(text) {
+                            continue;
+                        }
+                        if text == env_key || text.starts_with("SYNAPSE_MCP_") {
+                            record_environment_value(text, &mut required, Some(&mut values))?;
+                        } else if text != "HOME" {
+                            if let Ok(resolved) = env::var(text) {
+                                required.insert(text.to_string());
+                                record_secret_value(&mut values, text, resolved)?;
+                            }
+                        }
+                    }
+                }
             }
         }
     }
     Ok(values)
-}
-
-fn rewrite_home_paths(value: &mut Value, home: &str) {
-    match value {
-        Value::Object(object) => {
-            for child in object.values_mut() {
-                rewrite_home_paths(child, home);
-            }
-        }
-        Value::Array(items) => {
-            for child in items {
-                rewrite_home_paths(child, home);
-            }
-        }
-        Value::String(text) if text.contains(home) => {
-            *text = replace_home_path(text, home);
-        }
-        _ => {}
-    }
-}
-
-fn replace_home_path(text: &str, home: &str) -> String {
-    let mut output = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(index) = rest.find(home) {
-        let before = rest[..index].chars().next_back();
-        let after = rest[index + home.len()..].chars().next();
-        let boundary_before = before
-            .is_none_or(|c| c.is_whitespace() || matches!(c, '\'' | '"' | '=' | ':' | '(' | '['));
-        let boundary_after = after.is_none_or(|c| c == '/');
-        output.push_str(&rest[..index]);
-        if boundary_before && boundary_after {
-            output.push_str("${HOME}");
-            rest = &rest[index + home.len()..];
-        } else {
-            let first = rest[index..].chars().next().unwrap();
-            output.push(first);
-            rest = &rest[index + first.len_utf8()..];
-        }
-    }
-    output.push_str(rest);
-    output
 }
 
 fn collect_arg_environment(
@@ -2359,34 +3266,190 @@ fn record_secret_value(
     Ok(())
 }
 
-fn resolve_secret_command(value: &str) -> io::Result<String> {
-    if !safe_secret_command(value) {
+fn tokenize_command(command: &str) -> io::Result<Vec<String>> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut chars = command.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            c if c.is_whitespace() => {
+                if in_token {
+                    tokens.push(std::mem::take(&mut current));
+                    in_token = false;
+                }
+            }
+            '\'' => {
+                in_token = true;
+                let mut closed = false;
+                for inner in chars.by_ref() {
+                    if inner == '\'' {
+                        closed = true;
+                        break;
+                    }
+                    current.push(inner);
+                }
+                if !closed {
+                    return Err(invalid_data(
+                        "MCP secret command has an unterminated single quote",
+                    ));
+                }
+            }
+            '"' => {
+                in_token = true;
+                let mut closed = false;
+                while let Some(inner) = chars.next() {
+                    match inner {
+                        '"' => {
+                            closed = true;
+                            break;
+                        }
+                        '\\' => {
+                            let Some(escaped) = chars.next() else {
+                                return Err(invalid_data(
+                                    "MCP secret command has a trailing backslash",
+                                ));
+                            };
+                            match escaped {
+                                '"' | '\\' => current.push(escaped),
+                                other => {
+                                    current.push('\\');
+                                    current.push(other);
+                                }
+                            }
+                        }
+                        other => current.push(other),
+                    }
+                }
+                if !closed {
+                    return Err(invalid_data(
+                        "MCP secret command has an unterminated double quote",
+                    ));
+                }
+            }
+            '\\' => {
+                return Err(invalid_data(
+                    "MCP secret command contains unsupported backslash escaping",
+                ));
+            }
+            other => {
+                in_token = true;
+                current.push(other);
+            }
+        }
+    }
+    if in_token {
+        tokens.push(current);
+    }
+    Ok(tokens)
+}
+
+fn parse_secret_command(value: &str) -> io::Result<Vec<String>> {
+    if looks_like_secret_literal(value) {
         return Err(invalid_data(
             "MCP secret command is not a recognized credential resolver",
         ));
     }
-    let command = value.trim_start_matches('!').trim_start();
+    let Some(rest) = value.strip_prefix('!') else {
+        return Err(invalid_data(
+            "MCP secret command is not a recognized credential resolver",
+        ));
+    };
+    let command = rest.trim();
+    if command.is_empty() {
+        return Err(invalid_data(
+            "MCP secret command is not a recognized credential resolver",
+        ));
+    }
+    if command.contains([
+        '\0', '\n', '\r', ';', '|', '&', '>', '<', '`', '*', '?', '~',
+    ]) || command.contains("$(")
+    {
+        return Err(invalid_data(
+            "MCP secret command contains forbidden shell metacharacters",
+        ));
+    }
+    let argv = tokenize_command(command)?;
+    if argv.is_empty() {
+        return Err(invalid_data(
+            "MCP secret command is not a recognized credential resolver",
+        ));
+    }
+    // Reject `${` everywhere except an exact `${HOME}` prefix in `cat <path>`,
+    // which `portable_mcp` emits when making local token file paths portable.
+    let is_cat = argv[0] == "cat";
+    for (index, arg) in argv.iter().enumerate() {
+        if arg.contains("${") {
+            let allowed_home_cat = is_cat
+                && index == 1
+                && (arg == "${HOME}"
+                    || (arg.starts_with("${HOME}/") && !arg["${HOME}/".len()..].contains("${")));
+            if !allowed_home_cat {
+                return Err(invalid_data(
+                    "MCP secret command contains forbidden shell expansion",
+                ));
+            }
+        }
+    }
+    let allowed = match argv[0].as_str() {
+        "printenv" => argv.len() == 2 && valid_env_name(&argv[1]),
+        "gh" => argv.len() >= 3 && argv[1] == "auth" && argv[2] == "token",
+        "security" => argv.len() >= 3 && argv[1] == "find-generic-password",
+        "pass" => argv.len() >= 3 && argv[1] == "show",
+        "op" => argv.len() >= 3 && argv[1] == "read",
+        "aws" => argv.len() >= 3 && argv[1] == "secretsmanager",
+        "cat" => argv.len() == 2 && !argv[1].is_empty() && !argv[1].starts_with('-'),
+        _ => false,
+    };
+    if !allowed {
+        return Err(invalid_data(
+            "MCP secret command is not a recognized credential resolver",
+        ));
+    }
+    Ok(argv)
+}
+
+fn resolve_secret_command(value: &str) -> io::Result<String> {
+    let mut argv = parse_secret_command(value)?;
+    if argv[0] == "printenv" {
+        let var_name = &argv[1];
+        let resolved = env::var(var_name).map_err(|_| {
+            invalid_data(format!(
+                "MCP secret command failed: environment variable {var_name:?} is not set"
+            ))
+        })?;
+        return Ok(resolved.trim_end_matches(['\r', '\n']).to_string());
+    }
+    if argv[0] == "cat" && (argv[1] == "${HOME}" || argv[1].starts_with("${HOME}/")) {
+        let home = crate::state::home_dir().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "cannot resolve home directory")
+        })?;
+        let suffix = argv[1].strip_prefix("${HOME}").unwrap_or_default();
+        argv[1] = format!("{}{suffix}", home.to_string_lossy());
+    }
     // OMP resolves these with a bounded wait; mirror that so a resolver that
     // blocks (e.g. `cat` on a FIFO) cannot hang capture forever.
     const RESOLVER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
     const MAX_RESOLVER_OUTPUT: u64 = 1024 * 1024;
-    let mut child = Command::new("sh")
-        .arg("-c")
-        .arg(command)
+    let mut child = Command::new(&argv[0])
+        .args(&argv[1..])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
         .map_err(|error| io::Error::new(error.kind(), "failed to resolve MCP secret command"))?;
     // Drain stdout on a thread so a large-but-finite output cannot deadlock on
-    // a full pipe; the cap stops the read so the writer dies on EPIPE instead
-    // of exhausting memory.
+    // a full pipe; read up to MAX_RESOLVER_OUTPUT + 1 bytes so oversized output
+    // is detected and rejected explicitly instead of silently truncated.
     let mut stdout = child.stdout.take().expect("stdout was piped");
-    let reader = std::thread::spawn(move || {
+    let reader = std::thread::spawn(move || -> io::Result<Vec<u8>> {
         let mut buf = Vec::new();
-        let mut limited = std::io::Read::take(&mut stdout, MAX_RESOLVER_OUTPUT);
-        let _ = std::io::Read::read_to_end(&mut limited, &mut buf);
-        buf
+        {
+            let mut limited = std::io::Read::take(&mut stdout, MAX_RESOLVER_OUTPUT + 1);
+            std::io::Read::read_to_end(&mut limited, &mut buf)?;
+        }
+        drop(stdout);
+        Ok(buf)
     });
     let deadline = std::time::Instant::now() + RESOLVER_TIMEOUT;
     let status = loop {
@@ -2411,8 +3474,15 @@ fn resolve_secret_command(value: &str) -> io::Result<String> {
             }
         }
     };
-    let buf = reader.join().unwrap_or_default();
     let status = status?;
+    let buf = reader
+        .join()
+        .map_err(|_| io::Error::other("MCP secret command reader failed"))??;
+    if buf.len() as u64 > MAX_RESOLVER_OUTPUT {
+        return Err(invalid_data(format!(
+            "MCP secret command output exceeds maximum size of {MAX_RESOLVER_OUTPUT} bytes"
+        )));
+    }
     if !status.success() {
         return Err(invalid_data(
             "MCP secret command failed while capturing encrypted secrets",
@@ -2425,6 +3495,7 @@ fn resolve_secret_command(value: &str) -> io::Result<String> {
 
 fn sanitize_env(
     server_name: &str,
+    server_env_tag: &str,
     value: &mut Value,
     required_env: &mut BTreeSet<String>,
     mut secret_values: Option<&mut BTreeMap<String, String>>,
@@ -2432,6 +3503,10 @@ fn sanitize_env(
     let env = value
         .as_object_mut()
         .ok_or_else(|| invalid_data(format!("MCP server {server_name:?} env must be an object")))?;
+
+    let env_keys: Vec<String> = env.keys().cloned().collect();
+    let env_key_refs: Vec<&str> = env_keys.iter().map(String::as_str).collect();
+    let key_tags = disambiguated_env_components(&env_key_refs);
 
     for (name, value) in env {
         if !valid_env_name(name) {
@@ -2447,27 +3522,30 @@ fn sanitize_env(
                 ))
             })?
             .to_string();
+        let key_tag = key_tags
+            .get(name)
+            .map(String::as_str)
+            .unwrap_or_else(|| name.as_str());
+        let namespaced = generated_variable_from_tags(server_env_tag, "ENV", key_tag);
         if current.starts_with('!') && secret_values.is_some() {
             // Resolved command output is a server-scoped secret: namespace it
             // like headers/auth so it cannot collide with a real env var of
             // the same name on another server or in the user's shell.
             let resolved = resolve_secret_command(&current)?;
-            let variable = generated_variable(server_name, &["env", name]);
-            record_secret_value(secret_values.as_deref_mut().unwrap(), &variable, resolved)?;
-            *value = Value::String(variable.clone());
-            required_env.insert(variable);
+            record_secret_value(secret_values.as_deref_mut().unwrap(), &namespaced, resolved)?;
+            *value = Value::String(namespaced.clone());
+            required_env.insert(namespaced);
             continue;
         }
         if let Some(references) = secret_indirection_references(&current, false)? {
-            for name in references {
-                record_environment_value(&name, required_env, secret_values.as_deref_mut())?;
+            for ref_name in references {
+                record_environment_value(&ref_name, required_env, secret_values.as_deref_mut())?;
             }
             continue;
         }
         // Already-portable manifests carry our own generated name back as the
         // value. Treat it as an env reference so validation and recapture stay
         // idempotent instead of storing the variable name as the secret.
-        let namespaced = generated_variable(server_name, &["env", name]);
         if current == namespaced {
             record_environment_value(&namespaced, required_env, secret_values.as_deref_mut())?;
             continue;
@@ -2482,10 +3560,9 @@ fn sanitize_env(
             // PATH=/custom must not become `export PATH=...` in every shell,
             // and two servers using the same env name must not share one
             // snapshot slot. Namespace per server, matching headers/auth.
-            let variable = generated_variable(server_name, &["env", name]);
-            record_secret_value(secret_values, &variable, current)?;
-            *value = Value::String(variable.clone());
-            required_env.insert(variable);
+            record_secret_value(secret_values, &namespaced, current)?;
+            *value = Value::String(namespaced.clone());
+            required_env.insert(namespaced);
         } else {
             // Without --with-secrets the literal cannot travel; keep the
             // self-name reference so the value comes from the real env var.
@@ -2498,6 +3575,7 @@ fn sanitize_env(
 
 fn sanitize_headers(
     server_name: &str,
+    server_env_tag: &str,
     value: &mut Value,
     required_env: &mut BTreeSet<String>,
     mut secret_values: Option<&mut BTreeMap<String, String>>,
@@ -2507,6 +3585,10 @@ fn sanitize_headers(
             "MCP server {server_name:?} headers must be an object"
         ))
     })?;
+
+    let header_keys: Vec<String> = headers.keys().cloned().collect();
+    let header_key_refs: Vec<&str> = header_keys.iter().map(String::as_str).collect();
+    let key_tags = disambiguated_env_components(&header_key_refs);
 
     for (name, value) in headers {
         if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
@@ -2523,7 +3605,11 @@ fn sanitize_headers(
             })?
             .to_string();
         let authorization = name.eq_ignore_ascii_case("Authorization");
-        let variable = generated_variable(server_name, &["headers", name]);
+        let key_tag = key_tags
+            .get(name)
+            .map(String::as_str)
+            .unwrap_or_else(|| name.as_str());
+        let variable = generated_variable_from_tags(server_env_tag, "HEADERS", key_tag);
         if current.starts_with('!') && secret_values.is_some() {
             let resolved = resolve_secret_command(&current)?;
             record_secret_value(secret_values.as_deref_mut().unwrap(), &variable, resolved)?;
@@ -2532,8 +3618,8 @@ fn sanitize_headers(
             continue;
         }
         if let Some(references) = secret_indirection_references(&current, authorization)? {
-            for name in references {
-                record_environment_value(&name, required_env, secret_values.as_deref_mut())?;
+            for ref_name in references {
+                record_environment_value(&ref_name, required_env, secret_values.as_deref_mut())?;
             }
             continue;
         }
@@ -2561,6 +3647,7 @@ fn auth_scheme_prefix(value: &str) -> Option<&str> {
 
 fn sanitize_secret_fields(
     server_name: &str,
+    server_env_tag: &str,
     path: &[String],
     value: &mut Value,
     required_env: &mut BTreeSet<String>,
@@ -2600,6 +3687,11 @@ fn sanitize_secret_fields(
     )?;
     object.remove("credentialId");
 
+    let field_tag = env_component(field);
+    let field_keys: Vec<String> = object.keys().cloned().collect();
+    let field_key_refs: Vec<&str> = field_keys.iter().map(String::as_str).collect();
+    let key_tags = disambiguated_env_components(&field_key_refs);
+
     for (name, child) in object {
         if sensitive_key(name) {
             let current = child
@@ -2610,15 +3702,23 @@ fn sanitize_secret_fields(
                     ))
                 })?
                 .to_string();
-            let variable = generated_variable(server_name, &[field, name]);
+            let key_tag = key_tags
+                .get(name)
+                .map(String::as_str)
+                .unwrap_or_else(|| name.as_str());
+            let variable = generated_variable_from_tags(server_env_tag, &field_tag, key_tag);
             if current.starts_with('!') && secret_values.is_some() {
                 let resolved = resolve_secret_command(&current)?;
                 record_secret_value(secret_values.as_deref_mut().unwrap(), &variable, resolved)?;
                 *child = Value::String(format!("${{{variable}}}"));
                 required_env.insert(variable);
             } else if let Some(references) = secret_indirection_references(&current, false)? {
-                for name in references {
-                    record_environment_value(&name, required_env, secret_values.as_deref_mut())?;
+                for ref_name in references {
+                    record_environment_value(
+                        &ref_name,
+                        required_env,
+                        secret_values.as_deref_mut(),
+                    )?;
                 }
             } else {
                 record_secret_value_if_requested(secret_values.as_deref_mut(), &variable, current)?;
@@ -2685,12 +3785,11 @@ fn secret_indirection_references(
     allow_auth_scheme: bool,
 ) -> io::Result<Option<Vec<String>>> {
     if value.starts_with('!') {
-        if safe_secret_command(value) {
-            return Ok(Some(Vec::new()));
+        let argv = parse_secret_command(value)?;
+        if argv[0] == "printenv" {
+            return Ok(Some(vec![argv[1].clone()]));
         }
-        return Err(invalid_data(
-            "MCP secret command is not a recognized credential resolver",
-        ));
+        return Ok(Some(Vec::new()));
     }
     let Some(references) = indirection_references(value)? else {
         return Ok(None);
@@ -2730,30 +3829,9 @@ fn secret_indirection_references(
     Ok(Some(references))
 }
 
-fn safe_secret_command(value: &str) -> bool {
-    if looks_like_secret_literal(value) {
-        return false;
-    }
-    let command = value.trim_start_matches('!').trim_start();
-    if command.contains([';', '|', '&', '>', '<', '`', '\n', '\r']) || command.contains("$(") {
-        return false;
-    }
-    command == "gh auth token"
-        || [
-            "printenv ",
-            "gh auth token ",
-            "cat ",
-            "security find-generic-password ",
-            "pass show ",
-            "op read ",
-            "aws secretsmanager ",
-        ]
-        .iter()
-        .any(|prefix| command.starts_with(prefix))
-}
-
 fn reject_unhandled_secrets(
     server_name: &str,
+    server_env_tag: &str,
     server: &serde_json::Map<String, Value>,
 ) -> io::Result<()> {
     if let Some(args) = server.get("args").and_then(Value::as_array) {
@@ -2802,7 +3880,12 @@ fn reject_unhandled_secrets(
             }
         }
     }
-    reject_secret_value(server_name, &mut Vec::new(), &Value::Object(server.clone()))
+    reject_secret_value(
+        server_name,
+        server_env_tag,
+        &mut Vec::new(),
+        &Value::Object(server.clone()),
+    )
 }
 
 fn validate_mcp_header_argument(server_name: &str, candidate: &str) -> io::Result<()> {
@@ -2855,9 +3938,22 @@ fn validate_mcp_env_argument(server_name: &str, candidate: &str) -> io::Result<(
     Ok(())
 }
 
-fn reject_secret_value(server_name: &str, path: &mut Vec<String>, value: &Value) -> io::Result<()> {
+fn reject_secret_value(
+    server_name: &str,
+    server_env_tag: &str,
+    path: &mut Vec<String>,
+    value: &Value,
+) -> io::Result<()> {
     match value {
         Value::Object(object) => {
+            let parent_is_env = path.last().map(String::as_str) == Some("env");
+            let env_key_tags = if parent_is_env {
+                let keys: Vec<String> = object.keys().cloned().collect();
+                let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+                Some(disambiguated_env_components(&key_refs))
+            } else {
+                None
+            };
             for (name, child) in object {
                 path.push(name.clone());
                 if sensitive_key(name) {
@@ -2871,13 +3967,23 @@ fn reject_secret_value(server_name: &str, path: &mut Vec<String>, value: &Value)
                         .get(path.len().saturating_sub(2))
                         .map(String::as_str)
                         .unwrap_or_default();
+                    let expected_generated = env_key_tags
+                        .as_ref()
+                        .and_then(|tags| tags.get(name))
+                        .map(|tag| generated_variable_from_tags(server_env_tag, "ENV", tag))
+                        .unwrap_or_else(|| {
+                            generated_variable_from_tags(
+                                server_env_tag,
+                                "ENV",
+                                &env_component(name),
+                            )
+                        });
                     // Env values may reference the real variable (self-name)
                     // or the server-scoped generated name secrets capture
                     // writes; anything else literal is rejected.
                     let env_reference = parent == "env"
                         && valid_env_name(text)
-                        && (text == name
-                            || text == generated_variable(server_name, &["env", name]));
+                        && (text == name || text == expected_generated);
                     let authorization =
                         parent == "headers" && name.eq_ignore_ascii_case("Authorization");
                     if !env_reference
@@ -2889,7 +3995,7 @@ fn reject_secret_value(server_name: &str, path: &mut Vec<String>, value: &Value)
                         )));
                     }
                 } else {
-                    reject_secret_value(server_name, path, child)?;
+                    reject_secret_value(server_name, server_env_tag, path, child)?;
                 }
                 path.pop();
             }
@@ -2897,7 +4003,7 @@ fn reject_secret_value(server_name: &str, path: &mut Vec<String>, value: &Value)
         Value::Array(items) => {
             for (index, child) in items.iter().enumerate() {
                 path.push(index.to_string());
-                reject_secret_value(server_name, path, child)?;
+                reject_secret_value(server_name, server_env_tag, path, child)?;
                 path.pop();
             }
         }
@@ -2921,6 +4027,52 @@ fn reject_secret_value(server_name: &str, path: &mut Vec<String>, value: &Value)
     Ok(())
 }
 
+fn secret_query_param(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let normalized: String = lower
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    matches!(
+        lower.as_str(),
+        "key"
+            | "api_key"
+            | "apikey"
+            | "api-key"
+            | "token"
+            | "access_token"
+            | "access-token"
+            | "refresh_token"
+            | "refresh-token"
+            | "auth"
+            | "secret"
+            | "client_secret"
+            | "client-secret"
+            | "password"
+            | "passwd"
+            | "sig"
+            | "signature"
+            | "credential"
+            | "bearer"
+    ) || matches!(
+        normalized.as_str(),
+        "key"
+            | "apikey"
+            | "token"
+            | "accesstoken"
+            | "refreshtoken"
+            | "auth"
+            | "secret"
+            | "clientsecret"
+            | "password"
+            | "passwd"
+            | "sig"
+            | "signature"
+            | "credential"
+            | "bearer"
+    ) || sensitive_key(name)
+}
+
 fn url_has_literal_secret(value: &str) -> bool {
     let Some((_, remainder)) = value.split_once("://") else {
         return false;
@@ -2934,14 +4086,13 @@ fn url_has_literal_secret(value: &str) -> bool {
     };
     let query = query_and_fragment.split('#').next().unwrap_or_default();
     query.split('&').any(|pair| {
-        let Some((_, value)) = pair.split_once('=') else {
+        let Some((key, val)) = pair.split_once('=') else {
             return false;
         };
-        !value.is_empty()
-            && secret_indirection_references(value, false)
-                .ok()
-                .flatten()
-                .is_none()
+        if val.is_empty() || is_safe_placeholder_only(val) {
+            return false;
+        }
+        secret_query_param(key) || looks_like_secret_literal(val)
     })
 }
 
@@ -2996,13 +4147,8 @@ fn valid_env_name(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-fn generated_variable(server_name: &str, path: &[&str]) -> String {
-    let mut variable = format!("SYNAPSE_MCP_{}", env_component(server_name));
-    for part in path {
-        variable.push('_');
-        variable.push_str(&env_component(part));
-    }
-    variable
+fn generated_variable_from_tags(server_tag: &str, section_tag: &str, key_tag: &str) -> String {
+    format!("SYNAPSE_MCP_{server_tag}_{section_tag}_{key_tag}")
 }
 
 fn env_component(name: &str) -> String {
@@ -3051,6 +4197,12 @@ mod tests {
         fn set_text(name: &'static str, value: &str) -> Self {
             let previous = env::var_os(name);
             env::set_var(name, value);
+            Self { name, previous }
+        }
+
+        fn remove(name: &'static str) -> Self {
+            let previous = env::var_os(name);
+            env::remove_var(name);
             Self { name, previous }
         }
     }
@@ -3985,6 +5137,7 @@ mod tests {
 
         let manifest = StackManifest {
             version: STACK_VERSION,
+            active_profile: None,
             omp_profiles: vec![OmpProfile {
                 name: "work".into(),
                 plugins: vec![PortablePlugin {
@@ -4004,6 +5157,8 @@ mod tests {
                     }
                 })),
                 required_env: Vec::new(),
+                settings: None,
+                plugin_settings: None,
             }],
             skillshare: None,
         };
@@ -4139,7 +5294,7 @@ mod tests {
                printf '.synapse\\nskills\\n'\n\
                exit 0\n\
              fi\n\
-             if [ \"$3\" = fetch ] || [ \"$3\" = checkout ] || [ \"$3\" = reset ] || [ \"$3\" = branch ]; then\n\
+             if [ \"$3\" = status ] || [ \"$3\" = fetch ] || [ \"$3\" = checkout ] || [ \"$3\" = reset ] || [ \"$3\" = branch ]; then\n\
                exit 0\n\
              fi\n\
              exit 1\n",
@@ -4157,6 +5312,7 @@ mod tests {
         let _remote = EnvGuard::set("SYNAPSE_TEST_REMOTE", Path::new(remote));
         let manifest = StackManifest {
             version: STACK_VERSION,
+            active_profile: None,
             omp_profiles: Vec::new(),
             skillshare: Some(SkillshareSource {
                 remote: remote.into(),
@@ -4250,7 +5406,7 @@ mod tests {
                  mkdir -p \"$2/.synapse/stack\"\n\
                  : > \"$2/.synapse/stack/stack.json\"\n\
                  exit 0;;\n\
-              merge-base|for-each-ref|rev-list|reset|branch)\n\
+              status|merge-base|for-each-ref|rev-list|reset|branch)\n\
                 exit 0;;\n\
              esac\n\
              exit 1\n",
@@ -4268,6 +5424,7 @@ mod tests {
         let _remote = EnvGuard::set("SYNAPSE_TEST_REMOTE", Path::new(remote));
         let manifest = StackManifest {
             version: STACK_VERSION,
+            active_profile: None,
             omp_profiles: Vec::new(),
             skillshare: Some(SkillshareSource {
                 remote: remote.into(),
@@ -5294,6 +6451,701 @@ mod tests {
         assert_eq!(
             fs::read_to_string(remote_work.join("skills/remote-skill/SKILL.md")).unwrap(),
             "edited\n"
+        );
+
+        fs::remove_dir_all(temp).ok();
+    }
+
+    #[test]
+    fn validate_remote_allows_ssh_username_and_rejects_embedded_credentials() {
+        for valid in [
+            "ssh://git@github.com/org/repo.git",
+            "git+ssh://git@github.com:22/org/repo.git",
+            "git@github.com:org/repo.git",
+            "https://github.com/org/repo.git",
+            "http://example.com/org/repo.git",
+        ] {
+            assert!(
+                validate_remote(valid).is_ok(),
+                "expected valid remote: {valid}"
+            );
+        }
+
+        for invalid in [
+            "https://user:pass@github.com/org/repo.git",
+            "https://user@github.com/org/repo.git",
+            "http://user@example.com/org/repo.git",
+            "ssh://user:pass@github.com/org/repo.git",
+            "git+ssh://user:pass@github.com/org/repo.git",
+            "ssh://@github.com/org/repo.git",
+            "user:pass@github.com:org/repo.git",
+        ] {
+            assert!(
+                validate_remote(invalid).is_err(),
+                "expected invalid remote: {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_secret_command_handles_printenv_natively_rejects_injection_and_oversized_output() {
+        let _lock = crate::test_utils::XDG_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let temp = tmpdir("secret-cmd");
+        let empty_path = temp.join("empty-bin");
+        fs::create_dir_all(&empty_path).unwrap();
+
+        // Native printenv works even with an empty PATH (proving no subprocess is spawned).
+        {
+            let _path = EnvGuard::set("PATH", &empty_path);
+            let _var = EnvGuard::set_text("SYNAPSE_NATIVE_PRINTENV_TEST", "native-value\n");
+            assert_eq!(
+                resolve_secret_command("!printenv SYNAPSE_NATIVE_PRINTENV_TEST").unwrap(),
+                "native-value"
+            );
+            assert!(resolve_secret_command("!printenv SYNAPSE_DEFINITELY_UNSET_VAR").is_err());
+        }
+
+        // Shell metacharacters, injection, and non-allowlisted commands are rejected.
+        for bad in [
+            "!printenv FOO; id",
+            "!printenv FOO | cat",
+            "!printenv FOO && echo hi",
+            "!printenv $(whoami)",
+            "!printenv `whoami`",
+            "!printenv ${FOO}",
+            "!cat /etc/hosts > /tmp/out",
+            "!cat /tmp/file*",
+            "!cat /tmp/file?",
+            "!cat ~/secret",
+            "!cat ${OTHER}/token",
+            "!echo ordinary-secret",
+            "!printenv FOO\necho bar",
+            "!cat -n /etc/hosts",
+        ] {
+            assert!(
+                resolve_secret_command(bad).is_err(),
+                "expected secret command rejection for: {bad:?}"
+            );
+        }
+
+        // Oversized output (> 1 MiB) fails explicitly instead of silently truncating.
+        let big_file = temp.join("oversized.txt");
+        fs::write(&big_file, vec![b'a'; 1024 * 1024 + 1]).unwrap();
+        let err = resolve_secret_command(&format!("!cat {}", big_file.display())).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            err.to_string().contains("exceeds maximum size"),
+            "expected explicit size error, got: {err}"
+        );
+
+        // Quoted path with spaces works without sh -c.
+        let spaced = temp.join("with spaces.txt");
+        fs::write(&spaced, "spaced-secret\n").unwrap();
+        assert_eq!(
+            resolve_secret_command(&format!("!cat '{}'", spaced.display())).unwrap(),
+            "spaced-secret"
+        );
+
+        fs::remove_dir_all(temp).ok();
+    }
+
+    #[test]
+    fn validate_manifest_succeeds_across_different_home_directories() {
+        let _lock = crate::test_utils::XDG_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let temp = tmpdir("cross-home");
+        let home_a = temp.join("home-alice");
+        let home_b = temp.join("home-bob");
+        fs::create_dir_all(&home_a).unwrap();
+        fs::create_dir_all(&home_b).unwrap();
+
+        // Capture on Machine A: a path under home_b is NOT Machine A's home so
+        // it stays literal, while Machine A's colon-delimited home paths rewrite to ${HOME}.
+        let (portable, required_env) = {
+            let _home = EnvGuard::set("HOME", &home_a);
+            let input = json!({
+                "mcpServers": {
+                    "tool": {
+                        "command": "node",
+                        "args": [
+                            home_b.join("shared/server.js").to_string_lossy(),
+                            format!("{}:{}/bin", home_a.display(), home_a.display())
+                        ]
+                    }
+                }
+            });
+            portable_mcp(&input).unwrap()
+        };
+
+        assert_eq!(
+            portable["mcpServers"]["tool"]["args"][0],
+            home_b.join("shared/server.js").to_string_lossy().as_ref()
+        );
+        assert_eq!(
+            portable["mcpServers"]["tool"]["args"][1],
+            "${HOME}:${HOME}/bin"
+        );
+
+        let manifest = StackManifest {
+            version: STACK_VERSION,
+            active_profile: None,
+            omp_profiles: vec![OmpProfile {
+                name: DEFAULT_PROFILE.into(),
+                plugins: Vec::new(),
+                mcp: Some(portable),
+                required_env,
+                settings: None,
+                plugin_settings: None,
+            }],
+            skillshare: None,
+        };
+
+        // Validating on Machine B (where HOME == home_b) must NOT falsely fail.
+        {
+            let _home = EnvGuard::set("HOME", &home_b);
+            let warnings = validate_manifest(&manifest).unwrap();
+            assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        }
+
+        fs::remove_dir_all(temp).ok();
+    }
+
+    #[test]
+    fn url_has_literal_secret_allows_benign_query_params_and_rejects_secret_params() {
+        assert!(!url_has_literal_secret(
+            "https://example.test/mcp?version=2&transport=sse"
+        ));
+        assert!(!url_has_literal_secret(
+            "https://example.test/mcp?api_key=${MY_API_KEY}&version=2"
+        ));
+        assert!(url_has_literal_secret(
+            "https://example.test/mcp?api_key=real_secret_value_12345678"
+        ));
+        assert!(url_has_literal_secret(
+            "https://example.test/mcp?version=2&token=secret-token"
+        ));
+        assert!(url_has_literal_secret(
+            "https://example.test/mcp?mode=ghp_1234567890abcdef"
+        ));
+        assert!(url_has_literal_secret("https://user:pass@example.test/mcp"));
+
+        // Benign query params also pass full portable_mcp validation.
+        let input = json!({
+            "mcpServers": {
+                "sse": {
+                    "type": "sse",
+                    "url": "https://example.test/mcp?version=2&transport=sse"
+                }
+            }
+        });
+        assert!(portable_mcp(&input).is_ok());
+    }
+
+    #[test]
+    fn capture_mcp_environment_collects_all_reference_forms() {
+        let _lock = crate::test_utils::XDG_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let temp = tmpdir("capture-mcp-env-all");
+        let agent = temp.join("agent");
+        fs::create_dir_all(&agent).unwrap();
+        fs::write(
+            agent.join("mcp.json"),
+            serde_json::to_vec(&json!({
+                "mcpServers": {
+                    "svc": {
+                        "command": "docker",
+                        "args": ["run", "-e", "SYNAPSE_CAP_ARG_VAR", "img"],
+                        "env": {
+                            "FROM_BRACE": "${SYNAPSE_CAP_BRACE_VAR}",
+                            "FROM_PRINTENV": "!printenv SYNAPSE_CAP_PRINTENV_VAR",
+                            "SYNAPSE_CAP_BARE_VAR": "SYNAPSE_CAP_BARE_VAR",
+                            "SCOPED": "SYNAPSE_MCP_SVC_ENV_SCOPED",
+                            "NODE_ENV": "production"
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let _a = EnvGuard::set_text("SYNAPSE_CAP_ARG_VAR", "arg-val");
+        let _b = EnvGuard::set_text("SYNAPSE_CAP_BRACE_VAR", "brace-val");
+        let _c = EnvGuard::set_text("SYNAPSE_CAP_PRINTENV_VAR", "printenv-val");
+        let _d = EnvGuard::set_text("SYNAPSE_CAP_BARE_VAR", "bare-val");
+        let _e = EnvGuard::set_text("SYNAPSE_MCP_SVC_ENV_SCOPED", "scoped-val");
+
+        let values = capture_mcp_environment(&temp, None).unwrap();
+        assert_eq!(
+            values.get("SYNAPSE_CAP_ARG_VAR").map(String::as_str),
+            Some("arg-val")
+        );
+        assert_eq!(
+            values.get("SYNAPSE_CAP_BRACE_VAR").map(String::as_str),
+            Some("brace-val")
+        );
+        assert_eq!(
+            values.get("SYNAPSE_CAP_PRINTENV_VAR").map(String::as_str),
+            Some("printenv-val")
+        );
+        assert_eq!(
+            values.get("SYNAPSE_CAP_BARE_VAR").map(String::as_str),
+            Some("bare-val")
+        );
+        assert_eq!(
+            values.get("SYNAPSE_MCP_SVC_ENV_SCOPED").map(String::as_str),
+            Some("scoped-val")
+        );
+        assert!(!values.contains_key("NODE_ENV"));
+        assert!(!values.contains_key("production"));
+
+        fs::remove_dir_all(temp).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_preflight_fails_before_writing_secrets_when_omp_binary_missing() {
+        let _lock = crate::test_utils::XDG_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let temp = tmpdir("preflight-missing-omp");
+        let home = temp.join("home");
+        let config = temp.join("config");
+        let omp_dir = home.join(".omp");
+        let empty_path = temp.join("empty-bin");
+        let input = temp.join("stack");
+        // Crucially, ~/.omp EXISTS on disk — preflight must still fail when
+        // the `omp` binary itself is missing.
+        fs::create_dir_all(&omp_dir).unwrap();
+        fs::create_dir_all(&empty_path).unwrap();
+        fs::create_dir_all(&input).unwrap();
+        fs::write(home.join(".bashrc"), "# original\n").unwrap();
+
+        let manifest = StackManifest {
+            version: STACK_VERSION,
+            active_profile: None,
+            omp_profiles: vec![OmpProfile {
+                name: DEFAULT_PROFILE.into(),
+                plugins: vec![PortablePlugin {
+                    name: "@example/plugin".into(),
+                    source: PluginSource::Package {
+                        spec: "@example/plugin@1.0.0".into(),
+                    },
+                    enabled: true,
+                    enabled_features: None,
+                }],
+                mcp: None,
+                required_env: Vec::new(),
+                settings: None,
+                plugin_settings: None,
+            }],
+            skillshare: None,
+        };
+        write_json(&input.join(MANIFEST_FILE), &manifest).unwrap();
+        let passphrase = age::secrecy::SecretString::from("test-pass".to_string());
+        secrets::write_snapshot(
+            &input.join(secrets::STACK_SECRETS_FILE),
+            &BTreeMap::from([("TOKEN".to_string(), "secret-val".to_string())]),
+            &passphrase,
+        )
+        .unwrap();
+
+        let _home = EnvGuard::set("HOME", &home);
+        let _config = EnvGuard::set("XDG_CONFIG_HOME", &config);
+        let _path = EnvGuard::set("PATH", &empty_path);
+        let _omp_dir = EnvGuard::set("SYNAPSE_OMP_DIR", &omp_dir);
+        let _pi_dir = EnvGuard::remove("PI_CONFIG_DIR");
+        let _omp_bin = EnvGuard::remove("SYNAPSE_OMP_BIN");
+        let _profile = EnvGuard::remove("SYNAPSE_PROFILE");
+        let _shell = EnvGuard::set_text("SHELL", "/bin/bash");
+
+        let err = restore_with_options(&StackRestoreOptions {
+            input: Some(&input),
+            trust: true,
+            with_secrets: true,
+            ..StackRestoreOptions::default()
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(
+            err.to_string().contains("OMP binary not found"),
+            "unexpected error: {err}"
+        );
+        // Neither secrets.env nor .bashrc may be touched on preflight failure.
+        assert!(!config.join("synapse/secrets.env").exists());
+        assert_eq!(
+            fs::read_to_string(home.join(".bashrc")).unwrap(),
+            "# original\n"
+        );
+
+        fs::remove_dir_all(temp).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn capture_and_restore_preserve_symlinked_and_settings_only_profiles_and_active_profile() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let _lock = crate::test_utils::XDG_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let temp = tmpdir("symlink-settings-profile");
+        let source_omp = temp.join("source-omp");
+        let target_omp = temp.join("target-omp");
+        let external_profile = temp.join("external-linked-profile");
+        let output = temp.join("stack");
+        let missing_skillshare = temp.join("missing-skillshare.yaml");
+
+        // Symlinked settings-only profile (no plugins, no mcp.json).
+        fs::create_dir_all(external_profile.join("agent")).unwrap();
+        fs::write(
+            external_profile.join("agent/config.yml"),
+            "model: claude-sonnet-4-5\ntheme: dark\napi_token: should-be-stripped\n",
+        )
+        .unwrap();
+        fs::create_dir_all(source_omp.join("profiles")).unwrap();
+        symlink(&external_profile, source_omp.join("profiles/linked")).unwrap();
+        fs::write(source_omp.join("active-profile"), "linked\n").unwrap();
+
+        // Default profile with safe plugin setting alongside a secret plugin setting.
+        fs::create_dir_all(source_omp.join("plugins")).unwrap();
+        fs::write(
+            source_omp.join("plugins/omp-plugins.lock.json"),
+            serde_json::to_vec(&json!({
+                "plugins": {},
+                "settings": {
+                    "my-plugin": {
+                        "mode": "compact",
+                        "api_token": "secret-should-not-leak"
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let _pi_dir = EnvGuard::remove("PI_CONFIG_DIR");
+        let _agent_dir = EnvGuard::remove("PI_CODING_AGENT_DIR");
+        let _omp_prof = EnvGuard::remove("OMP_PROFILE");
+        let _pi_prof = EnvGuard::remove("PI_PROFILE");
+        let _skillshare = EnvGuard::set("SYNAPSE_SKILLSHARE_CONFIG", &missing_skillshare);
+
+        let manifest = {
+            let _omp = EnvGuard::set("SYNAPSE_OMP_DIR", &source_omp);
+            capture_into(&output).unwrap()
+        };
+
+        // stack.json must be non-secret mode 0644 and must not contain stripped secrets.
+        let manifest_path = output.join(MANIFEST_FILE);
+        assert_eq!(
+            fs::metadata(&manifest_path).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        let raw_manifest = fs::read_to_string(&manifest_path).unwrap();
+        assert!(!raw_manifest.contains("should-be-stripped"));
+        assert!(!raw_manifest.contains("secret-should-not-leak"));
+        assert!(!raw_manifest.contains("plugin_settings"));
+        assert!(!raw_manifest.contains("compact"));
+
+        assert_eq!(manifest.active_profile.as_deref(), Some("linked"));
+        let linked = manifest
+            .omp_profiles
+            .iter()
+            .find(|p| p.name == "linked")
+            .expect("symlinked settings-only profile must be preserved");
+        assert_eq!(
+            linked.settings.as_ref().unwrap()["agent/config.yml"]["model"],
+            "claude-sonnet-4-5"
+        );
+        assert!(manifest
+            .omp_profiles
+            .iter()
+            .all(|p| p.plugin_settings.is_none()));
+
+        validate_manifest(&manifest).unwrap();
+
+        // Pre-populate a local-only secret field in target_omp to verify restore merges
+        // portable settings instead of deleting local credentials.
+        fs::create_dir_all(target_omp.join("profiles/linked/agent")).unwrap();
+        fs::write(
+            target_omp.join("profiles/linked/agent/config.yml"),
+            "api_token: keep-my-local-token\ntheme: light\n",
+        )
+        .unwrap();
+
+        // Restore into target OMP dir.
+        {
+            let _omp = EnvGuard::set("SYNAPSE_OMP_DIR", &target_omp);
+            restore_from(&output, &manifest, false).unwrap();
+        }
+        assert_eq!(
+            fs::read_to_string(target_omp.join("active-profile"))
+                .unwrap()
+                .trim(),
+            "linked"
+        );
+        let restored_cfg =
+            fs::read_to_string(target_omp.join("profiles/linked/agent/config.yml")).unwrap();
+        assert!(restored_cfg.contains("claude-sonnet-4-5"));
+        assert!(restored_cfg.contains("theme: dark"));
+        assert!(
+            restored_cfg.contains("keep-my-local-token"),
+            "local-only profile credential field must be preserved across restore: {restored_cfg}"
+        );
+        assert!(
+            !target_omp.join("plugins/omp-plugins.lock.json").exists(),
+            "plugin settings must remain excluded from Git-tracked stack capture"
+        );
+
+        fs::remove_dir_all(temp).ok();
+    }
+
+    #[test]
+    fn capture_and_restore_preview_make_no_writes_and_print_no_secrets() {
+        let _lock = crate::test_utils::XDG_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let temp = tmpdir("preview-mode");
+        let source_omp = temp.join("source-omp");
+        let target_omp = temp.join("target-omp");
+        let config = temp.join("config");
+        let preview_output = temp.join("never-created-stack");
+        let real_stack = temp.join("real-stack");
+        let missing_skillshare = temp.join("missing-skillshare.yaml");
+
+        const SECRET: &str = "super-secret-preview-token-value";
+        fs::create_dir_all(source_omp.join("agent")).unwrap();
+        fs::write(
+            source_omp.join("agent/mcp.json"),
+            serde_json::to_vec(&json!({
+                "mcpServers": {
+                    "demo": {
+                        "type": "http",
+                        "url": "https://example.test/mcp",
+                        "headers": {
+                            "Authorization": format!("Bearer {SECRET}")
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let _pi_dir = EnvGuard::remove("PI_CONFIG_DIR");
+        let _agent_dir = EnvGuard::remove("PI_CODING_AGENT_DIR");
+        let _config = EnvGuard::set("XDG_CONFIG_HOME", &config);
+        let _skillshare = EnvGuard::set("SYNAPSE_SKILLSHARE_CONFIG", &missing_skillshare);
+
+        // Capture preview must not write preview_output and must not leak SECRET.
+        {
+            let _omp = EnvGuard::set("SYNAPSE_OMP_DIR", &source_omp);
+            let opts = StackCaptureOptions {
+                output: Some(&preview_output),
+                with_secrets: true,
+                passphrase_stdin: false,
+                preview: true,
+                json: true,
+            };
+            let preview = plan_capture_preview(&opts).unwrap();
+            let encoded = serde_json::to_string(&preview).unwrap();
+            assert!(!encoded.contains(SECRET));
+            assert_eq!(preview.profiles.len(), 1);
+            assert_eq!(preview.profiles[0].mcp_servers, vec!["demo"]);
+            capture_with_options(&opts).unwrap();
+            assert!(!preview_output.exists());
+        }
+
+        // Capture a real stack with secrets to test restore preview.
+        {
+            let _omp = EnvGuard::set("SYNAPSE_OMP_DIR", &source_omp);
+            let passphrase = age::secrecy::SecretString::from("preview-pass".to_string());
+            capture_into_inner(&real_stack, Some(&passphrase)).unwrap();
+        }
+
+        // Restore preview works without --trust, writes nothing, and leaks no secrets.
+        {
+            let _omp = EnvGuard::set("SYNAPSE_OMP_DIR", &target_omp);
+            let opts = StackRestoreOptions {
+                input: Some(&real_stack),
+                trust: false,
+                with_secrets: true,
+                preview: true,
+                json: true,
+                ..StackRestoreOptions::default()
+            };
+            let preview = plan_restore_preview(&opts).unwrap();
+            let encoded = serde_json::to_string(&preview).unwrap();
+            assert!(!encoded.contains(SECRET));
+            assert!(preview.secrets_snapshot_present);
+            assert_eq!(preview.profiles.len(), 1);
+            restore_with_options(&opts).unwrap();
+            assert!(!target_omp.exists());
+            assert!(!config.join("synapse/secrets.env").exists());
+        }
+
+        fs::remove_dir_all(temp).ok();
+    }
+
+    #[test]
+    fn collision_disambiguation_for_servers_and_local_plugins() {
+        // Colliding server names `my-server` and `my_server` must get distinct env vars.
+        let input = json!({
+            "mcpServers": {
+                "my-server": {
+                    "type": "http",
+                    "url": "https://a.example.test/mcp",
+                    "headers": { "Authorization": "Bearer token-a" }
+                },
+                "my_server": {
+                    "type": "http",
+                    "url": "https://b.example.test/mcp",
+                    "headers": { "Authorization": "Bearer token-b" }
+                }
+            }
+        });
+        let mut secrets_map = BTreeMap::new();
+        let (portable, required_env) = portable_mcp_with_secrets(&input, &mut secrets_map).unwrap();
+        let auth_a = portable["mcpServers"]["my-server"]["headers"]["Authorization"]
+            .as_str()
+            .unwrap();
+        let auth_b = portable["mcpServers"]["my_server"]["headers"]["Authorization"]
+            .as_str()
+            .unwrap();
+        assert_ne!(auth_a, auth_b);
+        assert_eq!(secrets_map.len(), 2);
+        assert_eq!(required_env.len(), 2);
+
+        // Must also pass validate_manifest idempotently.
+        let manifest = StackManifest {
+            version: STACK_VERSION,
+            active_profile: None,
+            omp_profiles: vec![OmpProfile {
+                name: DEFAULT_PROFILE.into(),
+                plugins: Vec::new(),
+                mcp: Some(portable),
+                required_env,
+                settings: None,
+                plugin_settings: None,
+            }],
+            skillshare: None,
+        };
+        validate_manifest(&manifest).unwrap();
+
+        // Colliding local plugin names `@scope/pkg` and `_scope_pkg` must get distinct paths.
+        let paths = disambiguated_path_components(&["@scope/pkg", "_scope_pkg", "plain"]);
+        assert_ne!(paths["@scope/pkg"], paths["_scope_pkg"]);
+        assert_eq!(paths["plain"], "plain");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fetch_skillshare_remote_fails_closed_when_git_status_fails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _lock = crate::test_utils::XDG_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let temp = tmpdir("git-status-fail-closed");
+        let repo = temp.join("repo");
+        let git_log = temp.join("git.log");
+        let fake_git = temp.join("git-fake");
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(
+            &fake_git,
+            "#!/bin/sh\n\
+             printf 'git %s\\n' \"$*\" >> \"$SYNAPSE_TEST_GIT_LOG\"\n\
+             case \"$3\" in\n\
+              fetch) exit 0;;\n\
+              ls-remote)\n\
+                printf 'ref: refs/heads/main\\tHEAD\\n0123456789abcdef0123456789abcdef01234567\\tHEAD\\n'\n\
+                exit 0;;\n\
+              ls-tree)\n\
+                printf '.synapse/stack/stack.json\\n'\n\
+                exit 0;;\n\
+              status)\n\
+                exit 1;;\n\
+             esac\n\
+             exit 0\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_git, fs::Permissions::from_mode(0o755)).unwrap();
+        let _git = EnvGuard::set("SYNAPSE_GIT_BIN", &fake_git);
+        let _log = EnvGuard::set("SYNAPSE_TEST_GIT_LOG", &git_log);
+
+        let err = fetch_skillshare_remote(&repo).unwrap_err();
+        assert!(
+            err.to_string().contains("failed to check git status"),
+            "expected fail-closed git status error, got: {err}"
+        );
+        let logged = fs::read_to_string(&git_log).unwrap();
+        assert!(
+            !logged.contains("checkout"),
+            "checkout must not run when git status fails:\n{logged}"
+        );
+
+        fs::remove_dir_all(temp).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_profile_settings_and_mcp_preserve_private_0600_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tmpdir("private-config-perms");
+        let home = temp.join("home");
+        let omp = home.join(".omp");
+        let agent = omp.join("agent");
+        fs::create_dir_all(&agent).unwrap();
+
+        let settings_path = omp.join("settings.json");
+        fs::write(&settings_path, r#"{"api_token":"local-secret"}"#).unwrap();
+        fs::set_permissions(&settings_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let yaml_path = omp.join("config.yml");
+        fs::write(&yaml_path, "api_token: yaml-secret\n").unwrap();
+        fs::set_permissions(&yaml_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let mcp_path = agent.join("mcp.json");
+        fs::write(
+            &mcp_path,
+            r#"{"mcpServers":{"retained":{"command":"node","env":{"TOKEN":"raw-secret"}}}}"#,
+        )
+        .unwrap();
+        fs::set_permissions(&mcp_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let incoming_settings = serde_json::json!({
+            "settings.json": { "theme": "nord" },
+            "config.yml": { "editor": "nvim" }
+        });
+        restore_profile_settings(&omp, &agent, &home, &incoming_settings).unwrap();
+        assert_eq!(
+            fs::metadata(&settings_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(&yaml_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let portable_mcp = serde_json::json!({
+            "mcpServers": {
+                "new_srv": { "command": "npx", "args": ["srv"] }
+            }
+        });
+        restore_mcp(&mcp_path, &portable_mcp, false).unwrap();
+        assert_eq!(
+            fs::metadata(&mcp_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let backup_path = agent.join("mcp.json.synapse-backup");
+        assert_eq!(
+            fs::metadata(&backup_path).unwrap().permissions().mode() & 0o777,
+            0o600
         );
 
         fs::remove_dir_all(temp).ok();

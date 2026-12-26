@@ -1,5 +1,6 @@
 /// Supported operating systems
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // Only the current target's variant is constructed at compile time.
 pub enum OS {
     Mac,
     Linux,
@@ -8,6 +9,7 @@ pub enum OS {
 
 /// Supported CPU architectures
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // Only the current target's variant is constructed at compile time.
 pub enum Arch {
     X86_64,
     Aarch64,
@@ -15,25 +17,37 @@ pub enum Arch {
 
 /// Detect current OS at compile time
 pub fn detect_os() -> OS {
-    if cfg!(target_os = "macos") {
+    #[cfg(target_os = "macos")]
+    {
         OS::Mac
-    } else if cfg!(target_os = "linux") {
+    }
+    #[cfg(target_os = "linux")]
+    {
         OS::Linux
-    } else if cfg!(target_os = "windows") {
+    }
+    #[cfg(target_os = "windows")]
+    {
         OS::Windows
-    } else {
-        panic!("Unsupported OS")
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        compile_error!("Unsupported OS: synapse supports macOS, Linux, and Windows")
     }
 }
 
 /// Detect current architecture at compile time
 pub fn detect_arch() -> Arch {
-    if cfg!(target_arch = "x86_64") {
+    #[cfg(target_arch = "x86_64")]
+    {
         Arch::X86_64
-    } else if cfg!(target_arch = "aarch64") {
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
         Arch::Aarch64
-    } else {
-        panic!("Unsupported architecture")
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        compile_error!("Unsupported architecture: synapse supports x86_64 and aarch64")
     }
 }
 

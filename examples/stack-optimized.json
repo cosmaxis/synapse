@@ -20,13 +20,13 @@
             "env": { "GITHUB_PERSONAL_ACCESS_TOKEN": "!gh auth token --hostname github.com" },
             "type": "stdio"
           },
-          "cisco-github": {
+          "github-enterprise": {
             "command": "github-mcp-server",
-            "args": ["stdio", "--gh-host", "https://github-hyc.scm.engit.cisco.com", "--toolsets", "default,actions"],
-            "env": { "GITHUB_PERSONAL_ACCESS_TOKEN": "!gh auth token --hostname github-hyc.scm.engit.cisco.com" },
+            "args": ["stdio", "--gh-host", "https://github.example.com", "--toolsets", "default,actions"],
+            "env": { "GITHUB_PERSONAL_ACCESS_TOKEN": "!gh auth token --hostname github.example.com" },
             "type": "stdio"
           },
-          "cisco-jenkins": {
+          "jenkins": {
             "command": "${HOME}/.local/bin/mcp-jenkins",
             "args": ["--read-only"],
             "env": {
@@ -36,7 +36,7 @@
             },
             "type": "stdio"
           },
-          "cisco-jira": {
+          "jira": {
             "command": "${HOME}/.local/bin/mcp-atlassian",
             "args": ["--enabled-tools", "jira_get_issue,jira_search,jira_get_all_projects,jira_get_transitions", "--read-only"],
             "env": {
@@ -46,7 +46,7 @@
             },
             "type": "stdio"
           },
-          "cisco-sonar": {
+          "sonarqube": {
             "command": "docker",
             "args": ["run", "-i", "--init", "--rm", "--pull=never", "-e", "SONARQUBE_TOKEN", "-e", "SONARQUBE_URL", "-e", "SONARQUBE_READ_ONLY", "-e", "SONARQUBE_TOOLSETS", "-e", "SONARQUBE_LOG_TO_FILE_DISABLED", "sonarsource/sonarqube-mcp:1.25.0.3221"],
             "env": {
@@ -74,6 +74,5 @@
       ]
     }
   ],
-  "skillshare": { "remote": "git@github.com:thinhngotony/agents.git", "git_root": "root" },
-  "version": 1
+  "skillshare": { "remote": "git@github.com:org/agents.git", "git_root": "root" }
 }
