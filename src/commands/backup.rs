@@ -5113,9 +5113,8 @@ fn restore_v2_stream(
     if let Some(filter) = &profile_filter {
         for filename in ["active-profile", "current-profile", "profile"] {
             let marker_rel = manifest.omp.join(filename);
-            let staged_marker = stage.path().join(&marker_rel);
-            if let Some(resolved_marker) =
-                resolve_staged_path(stage.path(), target_home, &marker_rel)
+            if let Some((resolved_marker, exclusive_rels)) =
+                resolve_staged_file_with_chain(stage.path(), target_home, &marker_rel)
             {
                 if let Ok(text) = fs::read_to_string(&resolved_marker) {
                     let selected_name = text
@@ -5123,8 +5122,10 @@ fn restore_v2_stream(
                         .map(str::trim)
                         .find(|line| !line.is_empty() && !line.starts_with('#'));
                     if selected_name.is_some_and(|name| !filter.contains(name)) {
-                        let _ = fs::remove_file(&staged_marker);
-                        staged_relatives.retain(|p| p != &marker_rel);
+                        for drop_rel in exclusive_rels {
+                            let _ = fs::remove_file(stage.path().join(&drop_rel));
+                            staged_relatives.retain(|p| p != &drop_rel);
+                        }
                     }
                 }
             }
@@ -5553,8 +5554,13 @@ fn rebase_symlink_target(
     Ok(raw_target.to_path_buf())
 }
 
-fn resolve_staged_path(stage_root: &Path, target_home: &Path, rel: &Path) -> Option<PathBuf> {
+fn resolve_staged_file_with_chain(
+    stage_root: &Path,
+    target_home: &Path,
+    rel: &Path,
+) -> Option<(PathBuf, Vec<PathBuf>)> {
     let mut current = clean_relative_path(rel).ok()?;
+    let mut exclusive_rels = Vec::new();
     for _ in 0..40 {
         let comps: Vec<_> = current.components().collect();
         let mut probe = stage_root.to_path_buf();
@@ -5563,6 +5569,11 @@ fn resolve_staged_path(stage_root: &Path, target_home: &Path, rel: &Path) -> Opt
             probe.push(comp.as_os_str());
             let meta = fs::symlink_metadata(&probe).ok()?;
             if meta.file_type().is_symlink() {
+                if idx + 1 == comps.len() {
+                    if let Ok(link_rel) = clean_relative_path(&current) {
+                        exclusive_rels.push(link_rel);
+                    }
+                }
                 let raw_target = fs::read_link(&probe).ok()?;
                 let next_rel = if raw_target.is_absolute() {
                     let suffix = strip_home_prefix(&raw_target, target_home)?;
@@ -5598,10 +5609,18 @@ fn resolve_staged_path(stage_root: &Path, target_home: &Path, rel: &Path) -> Opt
             }
         }
         if !expanded {
-            return probe.is_file().then_some(probe);
+            if probe.is_file() {
+                exclusive_rels.push(current);
+                return Some((probe, exclusive_rels));
+            }
+            return None;
         }
     }
     None
+}
+
+fn resolve_staged_path(stage_root: &Path, target_home: &Path, rel: &Path) -> Option<PathBuf> {
+    resolve_staged_file_with_chain(stage_root, target_home, rel).map(|(path, _)| path)
 }
 
 fn detect_disk_active_profile_in_stage(
@@ -11974,5 +11993,83 @@ mod tests {
         assert!(env_text.contains(&format!("{def_key}='def-literal-secret'")));
         assert!(env_text.contains(&format!("{work_key}='existing-work-secret'")));
         assert!(!env_text.contains("work-literal-secret"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn selective_restore_preserves_symlinked_active_profile_selector_and_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_home = dir.path().join("src_home");
+        fs::create_dir_all(src_home.join(".omp/profiles/work")).unwrap();
+        fs::create_dir_all(src_home.join(".omp/profiles/default")).unwrap();
+        fs::create_dir_all(src_home.join("selectors")).unwrap();
+        fs::write(src_home.join("selectors/current"), "work\n").unwrap();
+        fs::write(
+            src_home.join(".omp/profiles/work/settings.json"),
+            r#"{"theme":"work"}"#,
+        )
+        .unwrap();
+        fs::write(
+            src_home.join(".omp/profiles/default/settings.json"),
+            r#"{"theme":"default"}"#,
+        )
+        .unwrap();
+        let src_home = src_home.canonicalize().unwrap();
+        std::os::unix::fs::symlink(
+            src_home.join("selectors/current"),
+            src_home.join(".omp/active-profile"),
+        )
+        .unwrap();
+
+        let archive = dir.path().join("selector-selective.age");
+        let built = build_capture_for_home(
+            &src_home,
+            &src_home.join(".config/synapse"),
+            &BTreeMap::new(),
+            &CaptureOptions {
+                output: Some(archive.clone()),
+                ..CaptureOptions::default()
+            },
+        )
+        .unwrap();
+        capture_v2_to(&archive, &built, passphrase()).unwrap();
+
+        // Target uses the same selector-link layout pointing to "default".
+        let target = dir.path().join("target");
+        fs::create_dir_all(target.join(".omp")).unwrap();
+        fs::create_dir_all(target.join("selectors")).unwrap();
+        fs::write(target.join("selectors/current"), "default\n").unwrap();
+        let target = target.canonicalize().unwrap();
+        std::os::unix::fs::symlink(
+            target.join("selectors/current"),
+            target.join(".omp/active-profile"),
+        )
+        .unwrap();
+
+        restore_any_from(
+            &archive,
+            &target,
+            &target.join(".config/synapse"),
+            passphrase(),
+            &RestoreOptions {
+                profiles: vec!["default".to_string()],
+                force: true,
+                trust: true,
+                confirm_stopped: true,
+                ..RestoreOptions::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            fs::read_to_string(target.join("selectors/current")).unwrap(),
+            "default\n"
+        );
+        assert_eq!(
+            fs::read_to_string(target.join(".omp/active-profile")).unwrap(),
+            "default\n"
+        );
+        assert!(target.join(".omp/profiles/default/settings.json").exists());
+        assert!(!target.join(".omp/profiles/work").exists());
     }
 }
