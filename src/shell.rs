@@ -101,7 +101,7 @@ impl Shell {
         }
     }
 
-    fn secret_environment_snippet(self) -> &'static str {
+    pub fn secret_environment_snippet(self) -> &'static str {
         match self {
             Shell::Bash | Shell::Zsh => concat!(
                 "# Synapse encrypted secrets\n",

@@ -1,7 +1,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::shell::{self, Shell};
+use crate::shell;
 use crate::state;
 
 /// `synapse uninstall [package] [--all]`
@@ -159,30 +159,6 @@ fn has_local_secrets(cfg_dir: &Path) -> bool {
     cfg_dir.join("secrets.env").exists() || cfg_dir.join("secrets.fish").exists()
 }
 
-fn secrets_only_snippet(sh: Shell) -> &'static str {
-    match sh {
-        Shell::Bash | Shell::Zsh => concat!(
-            "# Synapse encrypted secrets\n",
-            "_synapse_secrets=\"${XDG_CONFIG_HOME:-$HOME/.config}/synapse/secrets.env\"\n",
-            "if [ -r \"$_synapse_secrets\" ]; then\n",
-            "  . \"$_synapse_secrets\"\n",
-            "fi\n",
-            "unset _synapse_secrets\n",
-        ),
-        Shell::Fish => concat!(
-            "# Synapse encrypted secrets\n",
-            "set -g synapse_secrets \"$HOME/.config/synapse/secrets.env\"\n",
-            "if set -q XDG_CONFIG_HOME; and test -n \"$XDG_CONFIG_HOME\"\n",
-            "    set -g synapse_secrets \"$XDG_CONFIG_HOME/synapse/secrets.env\"\n",
-            "end\n",
-            "if test -r \"$synapse_secrets\"\n",
-            "    source \"$synapse_secrets\"\n",
-            "end\n",
-            "set -eg synapse_secrets\n",
-        ),
-    }
-}
-
 /// Strip the managed marker block from every configured shell rc and clean up
 /// orphaned Synapse completion scripts on disk.
 ///
@@ -212,7 +188,7 @@ fn remove_shell_config(cfg_dir: &Path) -> io::Result<ShellCleanupOutcome> {
         }
 
         let updated = if preserve_secrets {
-            shell::splice_block(&content, secrets_only_snippet(sh))
+            shell::splice_block(&content, sh.secret_environment_snippet())
         } else {
             shell::strip_block(&content)
         };
@@ -263,6 +239,7 @@ fn now_secs() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shell::Shell;
     use std::ffi::OsString;
     use tempfile::TempDir;
 
@@ -433,5 +410,43 @@ mod tests {
             resolved.is_absolute(),
             "home_dir must never return a relative path: {resolved:?}"
         );
+    }
+
+    #[test]
+    fn uninstall_preserves_fish_secrets_loader_when_secrets_exist() {
+        let _guard = crate::test_utils::XDG_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let home = TempDir::new().unwrap();
+        let xdg = TempDir::new().unwrap();
+        let mut env = EnvGuard::new();
+        env.set("HOME", home.path());
+        env.set("SHELL", "/usr/bin/fish");
+        env.set("XDG_CONFIG_HOME", xdg.path());
+
+        let cfg = state::config_dir();
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::write(cfg.join("secrets.fish"), "set -gx TOKEN 'abc\\\\'\n").unwrap();
+
+        let rc = Shell::Fish.rc_path(home.path());
+        std::fs::create_dir_all(rc.parent().unwrap()).unwrap();
+        std::fs::write(&rc, "# USER FISH\n").unwrap();
+        shell::configure_rc(Shell::Fish, home.path(), None).unwrap();
+
+        let outcome = remove_shell_config(&cfg).unwrap();
+        assert!(outcome.preserved_secrets);
+        assert_eq!(outcome.rc_files, vec![rc.clone()]);
+
+        let after = std::fs::read_to_string(&rc).unwrap();
+        assert!(after.contains("# USER FISH"));
+        assert!(
+            after.contains("secrets.fish"),
+            "Fish uninstall must keep sourcing secrets.fish, got:\n{after}"
+        );
+        assert!(
+            !after.contains("secrets.env"),
+            "Fish uninstall must not reference POSIX secrets.env, got:\n{after}"
+        );
+        assert!(!after.contains("SYNAPSE_PROFILE"));
     }
 }

@@ -1223,7 +1223,7 @@ fn build_capture_for_home(
 
     // Collect candidate files across ALL categories so preview accurately reports both
     // included AND skipped/excluded categories.
-    let mut visited_paths: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut visited_paths: BTreeMap<PathBuf, Option<(BackupCategory, u64)>> = BTreeMap::new();
     let mut planned_files: Vec<PlannedFile> = Vec::new();
     let mut skipped_counts: BTreeMap<BackupCategory, (usize, u64)> = BTreeMap::new();
     let mut omitted_runtime_sockets = 0usize;
@@ -1315,7 +1315,7 @@ fn build_capture_for_home(
     }
 
     // Walk OMP root (handling profiles, symlinks, ephemeral sockets, categories).
-    let mut extra_symlink_targets: Vec<(PathBuf, BackupCategory)> = Vec::new();
+    let mut extra_symlink_targets: Vec<(PathBuf, Option<BackupCategory>)> = Vec::new();
     if path_exists(&omp_dir)? {
         walk_omp_tree(
             home,
@@ -1584,22 +1584,38 @@ fn build_capture_for_home(
 
     // Follow any intra-home symlink targets discovered inside selected categories
     // (for example, a symlinked profile dir or `.omp/skills -> ~/.config/skillshare/skills`).
-    for (target_path, cat) in extra_symlink_targets {
+    for (target_path, maybe_cat) in extra_symlink_targets {
         if path_exists(&target_path)? && relative_to_home(home, &target_path).is_ok() {
-            walk_categorized_tree(
-                home,
-                &target_path,
-                &omp_rel,
-                cat,
-                &selected_categories,
-                false,
-                &mut visited_paths,
-                &mut planned_files,
-                &mut skipped_counts,
-                &mut omitted_runtime_sockets,
-                &mut non_migratable_set,
-                &mut reauth_set,
-            )?;
+            match maybe_cat {
+                Some(cat) => walk_categorized_tree(
+                    home,
+                    &target_path,
+                    &omp_rel,
+                    cat,
+                    &selected_categories,
+                    false,
+                    &mut visited_paths,
+                    &mut planned_files,
+                    &mut skipped_counts,
+                    &mut omitted_runtime_sockets,
+                    &mut non_migratable_set,
+                    &mut reauth_set,
+                )?,
+                None => walk_extra_omp_root(
+                    home,
+                    &target_path,
+                    &omp_rel,
+                    None,
+                    &selected_categories,
+                    &mcp_overrides,
+                    &mut visited_paths,
+                    &mut planned_files,
+                    &mut skipped_counts,
+                    &mut omitted_runtime_sockets,
+                    &mut non_migratable_set,
+                    &mut reauth_set,
+                )?,
+            }
         }
     }
 
@@ -1746,13 +1762,11 @@ fn build_capture_for_home(
     let mut top_roots: Vec<PathBuf> = Vec::new();
 
     for file in &planned_files {
-        let size = file.override_bytes.as_ref().map_or_else(
-            || {
-                if file.is_symlink {
-                    0
-                } else {
-                    file.metadata.len()
-                }
+        let size = file.override_bytes.as_ref().map_or(
+            if file.is_symlink {
+                0
+            } else {
+                file.metadata.len()
             },
             |b| b.len() as u64,
         );
@@ -2029,10 +2043,15 @@ fn inspect_single_mcp_file(
     collect_mcp_env_refs(&doc, &mut referenced_vars);
 
     let mut literal_secrets: BTreeMap<String, String> = BTreeMap::new();
-    let sanitized = externalize_literal_mcp_secrets(&mut doc, &mut literal_secrets);
+    let sanitized = externalize_literal_mcp_secrets(profile_name, &mut doc, &mut literal_secrets);
     if sanitized && mcp_selected {
         let encoded = serde_json::to_vec_pretty(&doc).map_err(invalid)?;
-        mcp_overrides.insert(rel.to_path_buf(), encoded);
+        mcp_overrides.insert(rel.to_path_buf(), encoded.clone());
+        if let Ok(resolved_rel) = relative_to_home(home, mcp_path) {
+            if resolved_rel != rel {
+                mcp_overrides.insert(resolved_rel, encoded);
+            }
+        }
     }
 
     if mcp_selected {
@@ -2055,7 +2074,15 @@ fn inspect_single_mcp_file(
                             "MCP secret environment variable {var:?} contains a NUL byte"
                         )));
                     }
-                    mcp_secrets.insert(var.clone(), value);
+                    if let Some(existing) = mcp_secrets.get(&var) {
+                        if existing != &value {
+                            return Err(invalid(format!(
+                                "conflicting values for MCP secret {var:?} across profiles or servers"
+                            )));
+                        }
+                    } else {
+                        mcp_secrets.insert(var.clone(), value);
+                    }
                     secret_names_selected.insert(var);
                 } else {
                     reauth_set.insert(ReauthItem {
@@ -2194,7 +2221,35 @@ fn sanitize_env_segment(raw: &str) -> String {
     }
 }
 
+fn unique_namespaced_secret_var(
+    profile_name: &str,
+    server_name: &str,
+    field_kind: &str,
+    key: &str,
+    extracted: &BTreeMap<String, String>,
+) -> String {
+    let base = format!(
+        "SYNAPSE_MCP_{}_{}_{}_{}",
+        sanitize_env_segment(profile_name),
+        sanitize_env_segment(server_name),
+        sanitize_env_segment(field_kind),
+        sanitize_env_segment(key)
+    );
+    if !extracted.contains_key(&base) {
+        return base;
+    }
+    let mut suffix = 2usize;
+    loop {
+        let candidate = format!("{base}_{suffix}");
+        if !extracted.contains_key(&candidate) {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
 fn externalize_literal_mcp_secrets(
+    profile_name: &str,
     doc: &mut Value,
     extracted: &mut BTreeMap<String, String>,
 ) -> bool {
@@ -2214,15 +2269,8 @@ fn externalize_literal_mcp_secrets(
                 if text.is_empty() || text.contains('$') || !is_secret_like_key(key) {
                     continue;
                 }
-                let env_name = if secrets::valid_env_name(key) {
-                    key.clone()
-                } else {
-                    format!(
-                        "SYNAPSE_MCP_{}_{}",
-                        sanitize_env_segment(server_name),
-                        sanitize_env_segment(key)
-                    )
-                };
+                let env_name =
+                    unique_namespaced_secret_var(profile_name, server_name, "ENV", key, extracted);
                 extracted.insert(env_name.clone(), text.to_string());
                 *val = Value::String(format!("${{{env_name}}}"));
                 changed = true;
@@ -2236,10 +2284,12 @@ fn externalize_literal_mcp_secrets(
                 if text.is_empty() || text.contains('$') || !is_secret_like_key(header) {
                     continue;
                 }
-                let env_name = format!(
-                    "SYNAPSE_MCP_{}_{}",
-                    sanitize_env_segment(server_name),
-                    sanitize_env_segment(header)
+                let env_name = unique_namespaced_secret_var(
+                    profile_name,
+                    server_name,
+                    "HDR",
+                    header,
+                    extracted,
                 );
                 if let Some(token) = text.strip_prefix("Bearer ") {
                     if !token.is_empty() && !token.contains('$') {
@@ -2501,13 +2551,13 @@ fn walk_omp_tree(
     profile_filter: Option<&BTreeSet<String>>,
     selected_categories: &BTreeSet<BackupCategory>,
     mcp_overrides: &BTreeMap<PathBuf, Vec<u8>>,
-    visited: &mut BTreeSet<PathBuf>,
+    visited: &mut BTreeMap<PathBuf, Option<(BackupCategory, u64)>>,
     planned: &mut Vec<PlannedFile>,
     skipped_counts: &mut BTreeMap<BackupCategory, (usize, u64)>,
     omitted_runtime_sockets: &mut usize,
     non_migratable: &mut BTreeSet<NonMigratableNotice>,
     reauth: &mut BTreeSet<ReauthItem>,
-    extra_symlink_targets: &mut Vec<(PathBuf, BackupCategory)>,
+    extra_symlink_targets: &mut Vec<(PathBuf, Option<BackupCategory>)>,
 ) -> io::Result<()> {
     let mut pending = vec![omp_dir.to_path_buf()];
     while let Some(path) = pending.pop() {
@@ -2581,10 +2631,11 @@ fn walk_omp_tree(
                 }
                 continue;
             } else if ftype.is_symlink() {
-                // Symlinked profile directory: record link and also schedule its target under home.
+                // Symlinked profile directory: record link under OmpProfiles and classify its
+                // target contents individually via `walk_extra_omp_root` (`None` category).
                 if let Ok(target) = resolve_link_target(&path) {
                     if target.starts_with(home) {
-                        extra_symlink_targets.push((target, BackupCategory::OmpProfiles));
+                        extra_symlink_targets.push((target, None));
                     } else {
                         non_migratable.insert(NonMigratableNotice {
                             source_file: rel.clone(),
@@ -2593,17 +2644,17 @@ fn walk_omp_tree(
                         });
                     }
                 }
-                if selected_categories.contains(&BackupCategory::OmpProfiles)
-                    && visited.insert(rel.clone())
-                {
-                    planned.push(PlannedFile {
-                        relative: rel,
-                        category: BackupCategory::OmpProfiles,
-                        metadata,
-                        override_bytes: None,
-                        is_symlink: true,
-                    });
-                }
+                record_candidate_file(
+                    rel,
+                    BackupCategory::OmpProfiles,
+                    metadata,
+                    true,
+                    None,
+                    selected_categories.contains(&BackupCategory::OmpProfiles),
+                    visited,
+                    planned,
+                    skipped_counts,
+                );
                 continue;
             }
         }
@@ -2649,7 +2700,7 @@ fn walk_omp_tree(
                             path.display()
                         )));
                     }
-                    extra_symlink_targets.push((target, category));
+                    extra_symlink_targets.push((target, Some(category)));
                 }
             }
         } else if !ftype.is_file() {
@@ -2696,7 +2747,7 @@ fn walk_extra_omp_root(
     forced_category: Option<BackupCategory>,
     selected_categories: &BTreeSet<BackupCategory>,
     mcp_overrides: &BTreeMap<PathBuf, Vec<u8>>,
-    visited: &mut BTreeSet<PathBuf>,
+    visited: &mut BTreeMap<PathBuf, Option<(BackupCategory, u64)>>,
     planned: &mut Vec<PlannedFile>,
     skipped_counts: &mut BTreeMap<BackupCategory, (usize, u64)>,
     omitted_runtime_sockets: &mut usize,
@@ -2720,6 +2771,15 @@ fn walk_extra_omp_root(
         };
         let ftype = metadata.file_type();
         if ftype.is_dir() {
+            if path.file_name().and_then(|n| n.to_str()) == Some(".git")
+                && !selected_categories.contains(&BackupCategory::Caches)
+            {
+                let (count, bytes) = count_dir_files(&path);
+                let entry = skipped_counts.entry(BackupCategory::Caches).or_default();
+                entry.0 += count;
+                entry.1 = entry.1.saturating_add(bytes);
+                continue;
+            }
             for entry in fs::read_dir(&path)? {
                 pending.push(entry?.path());
             }
@@ -2792,7 +2852,7 @@ fn walk_categorized_tree(
     category: BackupCategory,
     selected_categories: &BTreeSet<BackupCategory>,
     force_include: bool,
-    visited: &mut BTreeSet<PathBuf>,
+    visited: &mut BTreeMap<PathBuf, Option<(BackupCategory, u64)>>,
     planned: &mut Vec<PlannedFile>,
     skipped_counts: &mut BTreeMap<BackupCategory, (usize, u64)>,
     omitted_runtime_sockets: &mut usize,
@@ -2886,18 +2946,31 @@ fn record_candidate_file(
     is_symlink: bool,
     override_bytes: Option<Vec<u8>>,
     include: bool,
-    visited: &mut BTreeSet<PathBuf>,
+    visited: &mut BTreeMap<PathBuf, Option<(BackupCategory, u64)>>,
     planned: &mut Vec<PlannedFile>,
     skipped_counts: &mut BTreeMap<BackupCategory, (usize, u64)>,
 ) {
-    if !visited.insert(relative.clone()) {
-        return;
-    }
-    let size = override_bytes.as_ref().map_or_else(
-        || if is_symlink { 0 } else { metadata.len() },
-        |b| b.len() as u64,
-    );
+    let size = override_bytes
+        .as_ref()
+        .map_or(if is_symlink { 0 } else { metadata.len() }, |b| {
+            b.len() as u64
+        });
     if include {
+        match visited.get(&relative) {
+            // Already scheduled for inclusion.
+            Some(None) => return,
+            // Previously scanned only as excluded; promote it into planned and undo skipped stats.
+            Some(Some((prev_cat, prev_bytes))) => {
+                if let Some(entry) = skipped_counts.get_mut(prev_cat) {
+                    entry.0 = entry.0.saturating_sub(1);
+                    entry.1 = entry.1.saturating_sub(*prev_bytes);
+                }
+                visited.insert(relative.clone(), None);
+            }
+            None => {
+                visited.insert(relative.clone(), None);
+            }
+        }
         planned.push(PlannedFile {
             relative,
             category,
@@ -2906,6 +2979,10 @@ fn record_candidate_file(
             is_symlink,
         });
     } else {
+        if visited.contains_key(&relative) {
+            return;
+        }
+        visited.insert(relative, Some((category, size)));
         let entry = skipped_counts.entry(category).or_default();
         entry.0 += 1;
         entry.1 = entry.1.saturating_add(size);
@@ -3174,7 +3251,7 @@ fn plan_restore_v2(
             &manifest,
             &selected_categories,
             profile_filter.as_ref(),
-            options.restore_keychain,
+            options,
         );
         if will_extract && entry.header().entry_type().is_symlink() {
             if let Some(link_target) = entry.link_name()? {
@@ -3233,7 +3310,7 @@ fn plan_restore_v2(
             &manifest,
             &selected_categories,
             profile_filter.as_ref(),
-            options.restore_keychain,
+            options,
         ) {
             continue;
         }
@@ -3684,17 +3761,32 @@ fn entry_profile_name(rel: &Path, omp_rel: &Path) -> Option<String> {
     Some(omp::DEFAULT_PROFILE.to_string())
 }
 
+fn is_custom_included(entry: &CapturedEntry, manifest: &ManifestV2) -> bool {
+    manifest
+        .custom_includes
+        .iter()
+        .any(|inc| entry.relative == *inc || entry.relative.starts_with(inc))
+}
+
 fn entry_selected_for_restore(
     entry: &CapturedEntry,
     manifest: &ManifestV2,
     selected_categories: &BTreeSet<BackupCategory>,
     profile_filter: Option<&BTreeSet<String>>,
-    restore_keychain: bool,
+    options: &RestoreOptions,
 ) -> bool {
     if !selected_categories.contains(&entry.category) {
-        return false;
+        let allowed_custom = is_custom_included(entry, manifest)
+            && !options.exclude_categories.contains(&entry.category)
+            && options
+                .only_categories
+                .as_ref()
+                .is_none_or(|only| only.contains(&entry.category));
+        if !allowed_custom {
+            return false;
+        }
     }
-    if !restore_keychain && entry.relative.starts_with("Library/Keychains") {
+    if !options.restore_keychain && entry.relative.starts_with("Library/Keychains") {
         return false;
     }
     if let Some(filter) = profile_filter {
@@ -3719,7 +3811,14 @@ fn restore_v2_stream(
     let needs_home_rebase = manifest.home != target_home;
 
     let skipped_keychain = manifest.includes_keychain
-        && selected_categories.contains(&BackupCategory::Credentials)
+        && (selected_categories.contains(&BackupCategory::Credentials)
+            || (!options
+                .exclude_categories
+                .contains(&BackupCategory::Credentials)
+                && manifest
+                    .custom_includes
+                    .iter()
+                    .any(|inc| inc.starts_with("Library/Keychains"))))
         && !options.restore_keychain;
 
     // Collect entries that will be restored and pre-check collisions BEFORE staging or mutating.
@@ -3732,7 +3831,7 @@ fn restore_v2_stream(
                 &manifest,
                 &selected_categories,
                 profile_filter.as_ref(),
-                options.restore_keychain,
+                options,
             )
         })
         .collect();
@@ -3782,7 +3881,7 @@ fn restore_v2_stream(
             &manifest,
             &selected_categories,
             profile_filter.as_ref(),
-            options.restore_keychain,
+            options,
         ) {
             io::copy(&mut entry, &mut io::sink())?;
             continue;
@@ -3979,14 +4078,54 @@ fn restore_v2_stream(
         return Err(error);
     }
 
-    // Restore encrypted MCP credentials into mode-0600 secrets.env + secrets.fish ONLY on explicit opt-in.
+    // Restore non-secret layout overrides (with home rebasing) and, on explicit `--with-secrets`,
+    // encrypted MCP credentials into mode-0600 secrets.env + secrets.fish.
+    let mut env_to_write: BTreeMap<String, String> = BTreeMap::new();
+    let restore_layout = selected_categories.iter().any(|c| {
+        matches!(
+            c,
+            BackupCategory::OmpProfiles
+                | BackupCategory::Mcp
+                | BackupCategory::Plugins
+                | BackupCategory::ToolConfig
+        )
+    });
+    if restore_layout {
+        for (key, value) in &manifest.layout_metadata {
+            if value.contains('\0') || value.contains('\n') || value.contains('\r') {
+                continue;
+            }
+            let (rebased, count) = if needs_home_rebase {
+                omp::rebase_path_string(value, &manifest.home, target_home)
+            } else {
+                (value.clone(), 0)
+            };
+            // Only restore path-valued layout overrides if relative (PI_CONFIG_DIR) or under target_home.
+            let is_path_var = matches!(
+                key.as_str(),
+                "PI_CODING_AGENT_DIR"
+                    | "XDG_DATA_HOME"
+                    | "XDG_STATE_HOME"
+                    | "XDG_CACHE_HOME"
+                    | "XDG_CONFIG_HOME"
+                    | "SYNAPSE_OMP_DIR"
+            );
+            if is_path_var {
+                let p = Path::new(&rebased);
+                if !p.starts_with(target_home) {
+                    continue;
+                }
+            }
+            rebased_path_count += count;
+            env_to_write.insert(key.clone(), rebased);
+        }
+    }
+
     let mut secrets_restored_count = 0usize;
     let mut reauth_set: BTreeSet<ReauthItem> = manifest.reauth_items.iter().cloned().collect();
     if options.with_secrets && !manifest.mcp_secrets.is_empty() {
-        secrets::write_local_environment_at(target_config, &manifest.mcp_secrets)?;
-        let default_synapse = target_home.join(".config/synapse");
-        if default_synapse != target_config {
-            secrets::write_local_environment_at(&default_synapse, &manifest.mcp_secrets)?;
+        for (k, v) in &manifest.mcp_secrets {
+            env_to_write.insert(k.clone(), v.clone());
         }
         secrets_restored_count = manifest.mcp_secrets.len();
     } else if !manifest.mcp_secrets.is_empty() {
@@ -3997,6 +4136,13 @@ fn restore_v2_stream(
                 source: "backup:mcp_secrets".to_string(),
                 reason: "MCP secret was omitted during restore (--with-secrets not passed); re-run with --with-secrets or export manually".to_string(),
             });
+        }
+    }
+    if !env_to_write.is_empty() {
+        secrets::write_local_environment_at(target_config, &env_to_write)?;
+        let default_synapse = target_home.join(".config/synapse");
+        if default_synapse != target_config {
+            secrets::write_local_environment_at(&default_synapse, &env_to_write)?;
         }
     }
     if skipped_keychain {
@@ -7734,5 +7880,297 @@ mod tests {
             &mut notices,
         )
         .is_err());
+    }
+
+    #[test]
+    fn explicit_include_overrides_excluded_scan_and_restores_under_essentials() {
+        let _lock = crate::test_utils::XDG_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _snap =
+            EnvSnapshot::capture(&["SYNAPSE_SKILLSHARE_CONFIG", "OMP_PROFILE", "PI_PROFILE"]);
+        env::remove_var("SYNAPSE_SKILLSHARE_CONFIG");
+        env::remove_var("OMP_PROFILE");
+        env::remove_var("PI_PROFILE");
+
+        let (dir, home) = rich_v2_fixture();
+        let backup = dir.path().join("include-ssh-key.age");
+        let opts = CaptureOptions {
+            output: Some(backup.clone()),
+            include_paths: vec![PathBuf::from(".ssh/id_ed25519")],
+            ..CaptureOptions::default()
+        };
+        let built = build_capture_for_home(
+            &home,
+            &home.join(".config/synapse"),
+            &BTreeMap::new(),
+            &opts,
+        )
+        .unwrap();
+
+        let paths: HashSet<PathBuf> = built
+            .manifest
+            .entries
+            .iter()
+            .map(|e| e.relative.clone())
+            .collect();
+        assert!(
+            paths.contains(Path::new(".ssh/id_ed25519")),
+            "explicitly included .ssh/id_ed25519 must be captured under essentials"
+        );
+        // Other excluded credentials (like .config/gh/hosts.yml) must remain excluded.
+        assert!(!paths.contains(Path::new(".config/gh/hosts.yml")));
+
+        capture_v2_to(&backup, &built, passphrase()).unwrap();
+        let target_home = dir.path().join("include-restore-target");
+        fs::create_dir_all(&target_home).unwrap();
+        let target_home = target_home.canonicalize().unwrap();
+        restore_any_from(
+            &backup,
+            &target_home,
+            &target_home.join(".config/synapse"),
+            passphrase(),
+            &RestoreOptions {
+                trust: true,
+                confirm_stopped: true,
+                ..RestoreOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(target_home.join(".ssh/id_ed25519")).unwrap(),
+            "private ssh key material"
+        );
+        assert!(!target_home.join(".config/gh/hosts.yml").exists());
+    }
+
+    #[test]
+    fn symlinked_profile_contents_are_classified_individually_and_mcp_secrets_sanitized() {
+        let _lock = crate::test_utils::XDG_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _snap =
+            EnvSnapshot::capture(&["SYNAPSE_SKILLSHARE_CONFIG", "OMP_PROFILE", "PI_PROFILE"]);
+        env::remove_var("SYNAPSE_SKILLSHARE_CONFIG");
+        env::remove_var("OMP_PROFILE");
+        env::remove_var("PI_PROFILE");
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        let real_profile = home.join("external-profiles/linked-work");
+        fs::create_dir_all(home.join(".omp/profiles")).unwrap();
+        fs::create_dir_all(real_profile.join("agent/sessions")).unwrap();
+        fs::create_dir_all(real_profile.join("cache")).unwrap();
+        fs::create_dir_all(real_profile.join("browser-profiles/default")).unwrap();
+        fs::write(real_profile.join("agent/config.yml"), "model: linked\n").unwrap();
+        fs::write(
+            real_profile.join("agent/mcp.json"),
+            r#"{"mcpServers":{"linked-srv":{"command":"npx","env":{"API_KEY":"linked-secret-xyz"}}}}"#,
+        )
+        .unwrap();
+        fs::write(real_profile.join("agent/auth.json"), r#"{"oauth":"x"}"#).unwrap();
+        fs::write(real_profile.join("agent/sessions/chat.jsonl"), "secret\n").unwrap();
+        fs::write(real_profile.join("cache/model.bin"), "cache\n").unwrap();
+        fs::write(
+            real_profile.join("browser-profiles/default/Cookies"),
+            "cookie\n",
+        )
+        .unwrap();
+        symlink(&real_profile, home.join(".omp/profiles/linked-work")).unwrap();
+
+        let home = home.canonicalize().unwrap();
+        let backup = dir.path().join("symlinked-profile.age");
+        let built = build_capture_for_home(
+            &home,
+            &home.join(".config/synapse"),
+            &BTreeMap::new(),
+            &CaptureOptions {
+                output: Some(backup.clone()),
+                ..CaptureOptions::default()
+            },
+        )
+        .unwrap();
+
+        let paths: HashSet<PathBuf> = built
+            .manifest
+            .entries
+            .iter()
+            .map(|e| e.relative.clone())
+            .collect();
+        assert!(paths.contains(Path::new(".omp/profiles/linked-work")));
+        assert!(paths.contains(Path::new("external-profiles/linked-work/agent/config.yml")));
+        assert!(paths.contains(Path::new("external-profiles/linked-work/agent/mcp.json")));
+        assert!(!paths.contains(Path::new(
+            "external-profiles/linked-work/agent/sessions/chat.jsonl"
+        )));
+        assert!(!paths.contains(Path::new("external-profiles/linked-work/cache/model.bin")));
+        assert!(!paths.contains(Path::new(
+            "external-profiles/linked-work/browser-profiles/default/Cookies"
+        )));
+        assert!(!paths.contains(Path::new("external-profiles/linked-work/agent/auth.json")));
+
+        // Verify literal secret in symlinked profile's mcp.json was sanitized out of the archive!
+        capture_v2_to(&backup, &built, passphrase()).unwrap();
+        let mut reader = open_backup(File::open(&backup).unwrap(), passphrase(), false).unwrap();
+        let _ = read_any_manifest(&mut reader).unwrap();
+        let mut raw = Vec::new();
+        reader.read_to_end(&mut raw).unwrap();
+        assert!(
+            !raw.windows(b"linked-secret-xyz".len())
+                .any(|w| w == b"linked-secret-xyz"),
+            "symlinked profile literal MCP secret leaked into archive"
+        );
+    }
+
+    #[test]
+    fn restores_rebased_layout_metadata_alongside_files() {
+        let _lock = crate::test_utils::XDG_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _snap =
+            EnvSnapshot::capture(&["SYNAPSE_SKILLSHARE_CONFIG", "OMP_PROFILE", "PI_PROFILE"]);
+        env::remove_var("SYNAPSE_SKILLSHARE_CONFIG");
+        env::remove_var("OMP_PROFILE");
+        env::remove_var("PI_PROFILE");
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let source_home = dir.path().join("alice");
+        fs::create_dir_all(source_home.join("custom-omp/agent")).unwrap();
+        fs::create_dir_all(source_home.join("custom-agent")).unwrap();
+        fs::write(source_home.join("custom-omp/agent/config.yml"), "ok: 1\n").unwrap();
+        fs::write(
+            source_home.join("custom-agent/mcp.json"),
+            r#"{"mcpServers":{}}"#,
+        )
+        .unwrap();
+        let source_home = source_home.canonicalize().unwrap();
+
+        let mut layout = BTreeMap::new();
+        layout.insert("PI_CONFIG_DIR".to_string(), "custom-omp".to_string());
+        layout.insert(
+            "PI_CODING_AGENT_DIR".to_string(),
+            source_home.join("custom-agent").display().to_string(),
+        );
+        layout.insert("OMP_PROFILE".to_string(), "default".to_string());
+
+        let backup = dir.path().join("custom-layout.age");
+        let built = build_capture_for_home(
+            &source_home,
+            &source_home.join(".config/synapse"),
+            &layout,
+            &CaptureOptions {
+                output: Some(backup.clone()),
+                ..CaptureOptions::default()
+            },
+        )
+        .unwrap();
+        capture_v2_to(&backup, &built, passphrase()).unwrap();
+
+        let target_home = dir.path().join("bob");
+        fs::create_dir_all(&target_home).unwrap();
+        let target_home = target_home.canonicalize().unwrap();
+        let target_config = target_home.join(".config/synapse");
+        restore_any_from(
+            &backup,
+            &target_home,
+            &target_config,
+            passphrase(),
+            &RestoreOptions {
+                trust: true,
+                confirm_stopped: true,
+                ..RestoreOptions::default()
+            },
+        )
+        .unwrap();
+
+        assert!(target_home.join("custom-omp/agent/config.yml").is_file());
+        assert!(target_home.join("custom-agent/mcp.json").is_file());
+        let env_text = fs::read_to_string(target_config.join("secrets.env")).unwrap();
+        assert!(env_text.contains("PI_CONFIG_DIR='custom-omp'"));
+        assert!(env_text.contains(&format!(
+            "PI_CODING_AGENT_DIR='{}/custom-agent'",
+            target_home.display()
+        )));
+        assert!(env_text.contains("OMP_PROFILE='default'"));
+        let fish_text = fs::read_to_string(target_config.join("secrets.fish")).unwrap();
+        assert!(fish_text.contains(&format!(
+            "set -gx PI_CODING_AGENT_DIR '{}/custom-agent'",
+            target_home.display()
+        )));
+    }
+
+    #[test]
+    fn namespaces_duplicate_mcp_secret_keys_across_servers_and_profiles() {
+        let _lock = crate::test_utils::XDG_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _snap =
+            EnvSnapshot::capture(&["SYNAPSE_SKILLSHARE_CONFIG", "OMP_PROFILE", "PI_PROFILE"]);
+        env::remove_var("SYNAPSE_SKILLSHARE_CONFIG");
+        env::remove_var("OMP_PROFILE");
+        env::remove_var("PI_PROFILE");
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let source_home = dir.path().join("src");
+        fs::create_dir_all(source_home.join(".omp/agent")).unwrap();
+        fs::create_dir_all(source_home.join(".omp/profiles/work/agent")).unwrap();
+        fs::write(
+            source_home.join(".omp/agent/mcp.json"),
+            r#"{"mcpServers":{"srv_a":{"command":"npx","env":{"API_KEY":"secret-alpha"}},"srv_b":{"command":"npx","env":{"API_KEY":"secret-beta"}}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            source_home.join(".omp/profiles/work/agent/mcp.json"),
+            r#"{"mcpServers":{"srv_a":{"command":"npx","env":{"API_KEY":"secret-gamma"}}}}"#,
+        )
+        .unwrap();
+        let source_home = source_home.canonicalize().unwrap();
+
+        let backup = dir.path().join("namespaced-secrets.age");
+        let built = build_capture_for_home(
+            &source_home,
+            &source_home.join(".config/synapse"),
+            &BTreeMap::new(),
+            &CaptureOptions {
+                output: Some(backup.clone()),
+                with_secrets: true,
+                ..CaptureOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(built.manifest.mcp_secrets.len(), 3);
+        let vals: BTreeSet<&str> = built
+            .manifest
+            .mcp_secrets
+            .values()
+            .map(String::as_str)
+            .collect();
+        assert!(vals.contains("secret-alpha"));
+        assert!(vals.contains("secret-beta"));
+        assert!(vals.contains("secret-gamma"));
+
+        capture_v2_to(&backup, &built, passphrase()).unwrap();
+        let target_home = dir.path().join("dst");
+        fs::create_dir_all(&target_home).unwrap();
+        let target_home = target_home.canonicalize().unwrap();
+        let target_config = target_home.join(".config/synapse");
+        let outcome = restore_any_from(
+            &backup,
+            &target_home,
+            &target_config,
+            passphrase(),
+            &RestoreOptions {
+                with_secrets: true,
+                trust: true,
+                confirm_stopped: true,
+                ..RestoreOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome.secrets_restored_count, 3);
+        let env_text = fs::read_to_string(target_config.join("secrets.env")).unwrap();
+        assert!(env_text.contains("secret-alpha"));
+        assert!(env_text.contains("secret-beta"));
+        assert!(env_text.contains("secret-gamma"));
     }
 }

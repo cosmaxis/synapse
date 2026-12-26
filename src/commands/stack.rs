@@ -794,7 +794,6 @@ fn capture_profile(
     };
 
     let settings = capture_profile_settings(name, root, agent_dir, warnings)?;
-    let plugin_settings = capture_safe_plugin_settings(name, lock.as_ref(), warnings)?;
 
     Ok(OmpProfile {
         name: name.to_string(),
@@ -802,7 +801,7 @@ fn capture_profile(
         mcp,
         required_env,
         settings,
-        plugin_settings,
+        plugin_settings: None,
     })
 }
 
@@ -885,43 +884,6 @@ fn capture_profile_settings(
         }
     }
     Ok((!captured.is_empty()).then_some(Value::Object(captured)))
-}
-
-fn capture_safe_plugin_settings(
-    profile_name: &str,
-    lock: Option<&Value>,
-    warnings: &mut Vec<String>,
-) -> io::Result<Option<Value>> {
-    let Some(settings_obj) = lock
-        .and_then(|value| value.get("settings"))
-        .and_then(Value::as_object)
-    else {
-        return Ok(None);
-    };
-    let home = crate::state::home_dir();
-    let mut safe = Map::new();
-    for (plugin_name, plugin_val) in settings_obj {
-        if validate_plugin_name(plugin_name).is_err() {
-            continue;
-        }
-        let Some(mut clean) = sanitize_non_secret_json(
-            &format!("profile {profile_name:?} plugin_settings.{plugin_name}"),
-            plugin_val,
-            warnings,
-        ) else {
-            continue;
-        };
-        if let Some(home) = home
-            .as_deref()
-            .filter(|p| p.is_absolute() && *p != Path::new("/"))
-        {
-            omp::rebase_json_value(&mut clean, home, Path::new("${HOME}"));
-        }
-        if !clean.as_object().is_some_and(Map::is_empty) {
-            safe.insert(plugin_name.clone(), clean);
-        }
-    }
-    Ok((!safe.is_empty()).then_some(Value::Object(safe)))
 }
 
 fn is_secret_setting_key(name: &str) -> bool {
@@ -2122,6 +2084,38 @@ fn apply_plugin_settings(plugins_dir: &Path, plugin_settings: &Value) -> io::Res
     write_json_value(&path, &lock)
 }
 
+fn merge_json_values(existing: &mut Value, incoming: Value) {
+    match (existing, incoming) {
+        (Value::Object(existing_map), Value::Object(incoming_map)) => {
+            for (k, v) in incoming_map {
+                match existing_map.get_mut(&k) {
+                    Some(slot) if slot.is_object() && v.is_object() => {
+                        merge_json_values(slot, v);
+                    }
+                    _ => {
+                        existing_map.insert(k, v);
+                    }
+                }
+            }
+        }
+        (slot, incoming) => {
+            *slot = incoming;
+        }
+    }
+}
+
+fn read_yaml_optional(path: &Path) -> io::Result<Option<Value>> {
+    match fs::read_to_string(path) {
+        Ok(text) => {
+            let parsed: Value =
+                serde_yaml::from_str(&text).map_err(|error| invalid_data(error.to_string()))?;
+            Ok(Some(parsed))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 fn restore_profile_settings(
     root: &Path,
     agent_dir: &Path,
@@ -2142,9 +2136,23 @@ fn restore_profile_settings(
             omp::rebase_json_value(&mut restored, Path::new("${HOME}"), home);
         }
         if rel.ends_with(".json") {
-            write_json_value(&dest, &restored)?;
+            let final_val = match read_json_optional(&dest)? {
+                Some(mut existing) => {
+                    merge_json_values(&mut existing, restored);
+                    existing
+                }
+                None => restored,
+            };
+            write_json_value(&dest, &final_val)?;
         } else {
-            let yaml = serde_yaml::to_string(&restored)
+            let final_val = match read_yaml_optional(&dest)? {
+                Some(mut existing) => {
+                    merge_json_values(&mut existing, restored);
+                    existing
+                }
+                None => restored,
+            };
+            let yaml = serde_yaml::to_string(&final_val)
                 .map_err(|error| invalid_data(error.to_string()))?;
             write_text_atomic(&dest, &yaml)?;
         }
@@ -6817,6 +6825,8 @@ mod tests {
         let raw_manifest = fs::read_to_string(&manifest_path).unwrap();
         assert!(!raw_manifest.contains("should-be-stripped"));
         assert!(!raw_manifest.contains("secret-should-not-leak"));
+        assert!(!raw_manifest.contains("plugin_settings"));
+        assert!(!raw_manifest.contains("compact"));
 
         assert_eq!(manifest.active_profile.as_deref(), Some("linked"));
         let linked = manifest
@@ -6828,19 +6838,23 @@ mod tests {
             linked.settings.as_ref().unwrap()["agent/config.yml"]["model"],
             "claude-sonnet-4-5"
         );
-        let default_prof = manifest
+        assert!(manifest
             .omp_profiles
             .iter()
-            .find(|p| p.name == DEFAULT_PROFILE)
-            .expect("default profile with safe plugin_settings must be preserved");
-        assert_eq!(
-            default_prof.plugin_settings.as_ref().unwrap()["my-plugin"]["mode"],
-            "compact"
-        );
+            .all(|p| p.plugin_settings.is_none()));
 
         validate_manifest(&manifest).unwrap();
 
-        // Restore into a clean target OMP dir.
+        // Pre-populate a local-only secret field in target_omp to verify restore merges
+        // portable settings instead of deleting local credentials.
+        fs::create_dir_all(target_omp.join("profiles/linked/agent")).unwrap();
+        fs::write(
+            target_omp.join("profiles/linked/agent/config.yml"),
+            "api_token: keep-my-local-token\ntheme: light\n",
+        )
+        .unwrap();
+
+        // Restore into target OMP dir.
         {
             let _omp = EnvGuard::set("SYNAPSE_OMP_DIR", &target_omp);
             restore_from(&output, &manifest, false).unwrap();
@@ -6854,11 +6868,14 @@ mod tests {
         let restored_cfg =
             fs::read_to_string(target_omp.join("profiles/linked/agent/config.yml")).unwrap();
         assert!(restored_cfg.contains("claude-sonnet-4-5"));
-        assert_eq!(
-            read_json_optional(&target_omp.join("plugins/omp-plugins.lock.json"))
-                .unwrap()
-                .unwrap()["settings"]["my-plugin"]["mode"],
-            "compact"
+        assert!(restored_cfg.contains("theme: dark"));
+        assert!(
+            restored_cfg.contains("keep-my-local-token"),
+            "local-only profile credential field must be preserved across restore: {restored_cfg}"
+        );
+        assert!(
+            !target_omp.join("plugins/omp-plugins.lock.json").exists(),
+            "plugin settings must remain excluded from Git-tracked stack capture"
         );
 
         fs::remove_dir_all(temp).ok();
