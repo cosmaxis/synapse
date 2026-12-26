@@ -7,19 +7,19 @@
   makeWrapper,
 }:
 let
-  version = "19.1.0";
+  version = "19.8.11";
 
   # The upstream package is published to npm only (no source repo tarball), and
   # dist/cli.js is a pre-bundled Bun script with a `#!/usr/bin/env bun` shebang.
   # So this is a fetch + resolve-deps + wrap job, not a compile.
   src = fetchurl {
-    url = "https://registry.npmjs.org/@oh-my-pi/pi-coding-agent/-/pi-coding-agent-19.1.0.tgz";
-    hash = "sha256-hqgKuFzpkrJCDasZSh3xyqjR6+t8EkWJ8Ec5NpEea/Q=";
+    url = "https://registry.npmjs.org/@oh-my-pi/pi-coding-agent/-/pi-coding-agent-${version}.tgz";
+    hash = "sha256-l9nnQmXC0OVPzenZ3uT0Fte/oLhy/j0U0IrniaDifDM=";
   };
 
   # dist/cli.js resolves these at runtime rather than inlining them. The
   # per-platform natives package is selected by npm from pi-natives'
-  # optionalDependencies via os/cpu fields, so the lockfile carries all five and
+  # optionalDependencies via os/cpu fields. The lockfile carries every variant;
   # npm installs only the one matching the build platform.
   nativesFor = {
     "x86_64-linux" = "@oh-my-pi/pi-natives-linux-x64";
@@ -34,14 +34,13 @@ buildNpmPackage (finalAttrs: {
   pname = "omp";
   inherit version src;
 
-  # package.json/package-lock.json pin @oh-my-pi/pi-coding-agent as a dependency
-  # so npm resolves the full runtime tree (the published package ships neither).
+  # Use our package.json and lockfile to install the pinned runtime tree.
   postPatch = ''
     cp ${./omp/package.json} package.json
     cp ${./omp/package-lock.json} package-lock.json
   '';
 
-  npmDepsHash = "sha256-eDksdek5/i3CYFejUP8QAJlUm3eH0bEBu/N+7HcSgu0=";
+  npmDepsHash = "sha256-YCblmgZnVCUWQN4bh3twmWvkS5pTB2LSm4YLiFDiR1Q=";
 
   # No build script, and lifecycle scripts in the dep tree must not run.
   dontNpmBuild = true;

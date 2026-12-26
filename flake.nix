@@ -46,9 +46,11 @@
         # The Rust CLI itself.
         synapse = pkgs.rustPlatform.buildRustPackage {
           pname = "synapse";
-          version = "1.2.0";
+          version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version;
           src = ./.;
           cargoLock.lockFile = ./Cargo.lock;
+          # Scrypt-based recovery tests compete for substantial memory when parallel.
+          dontUseCargoParallelTests = true;
           # Nix build sandbox has no `which` or `git`; tests that probe
           # `which <bin>` or shell out to git need both on PATH inside the sandbox.
           nativeBuildInputs = [ pkgs.which pkgs.git ];

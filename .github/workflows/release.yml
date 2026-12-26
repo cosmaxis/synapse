@@ -80,10 +80,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: isolate Rust toolchain
+        run: bash ci/setup-rust.sh
+
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
         with:
+          cache-bin: false
           key: release-${{ matrix.target }}
 
       - name: runner host triple matches the asset triple

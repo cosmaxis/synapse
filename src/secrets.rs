@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -23,7 +23,10 @@ struct SecretSnapshot {
     values: BTreeMap<String, String>,
 }
 
-pub fn prompt_new_passphrase() -> io::Result<SecretString> {
+pub fn prompt_new_passphrase(from_stdin: bool) -> io::Result<SecretString> {
+    if from_stdin {
+        return passphrase_stdin();
+    }
     let passphrase =
         SecretString::from(rpassword::prompt_password("Secret snapshot passphrase: ")?);
     if passphrase.expose_secret().is_empty() {
@@ -44,7 +47,10 @@ pub fn prompt_new_passphrase() -> io::Result<SecretString> {
     Ok(passphrase)
 }
 
-pub fn prompt_passphrase() -> io::Result<SecretString> {
+pub fn prompt_passphrase(from_stdin: bool) -> io::Result<SecretString> {
+    if from_stdin {
+        return passphrase_stdin();
+    }
     let passphrase =
         SecretString::from(rpassword::prompt_password("Secret snapshot passphrase: ")?);
     if passphrase.expose_secret().is_empty() {
@@ -54,6 +60,44 @@ pub fn prompt_passphrase() -> io::Result<SecretString> {
         ));
     }
     Ok(passphrase)
+}
+
+fn passphrase_stdin() -> io::Result<SecretString> {
+    let stdin = io::stdin();
+    if stdin.is_terminal() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--passphrase-stdin requires a pipe or file, not a terminal",
+        ));
+    }
+    passphrase_from_reader(stdin.lock())
+}
+
+fn passphrase_from_reader(reader: impl Read) -> io::Result<SecretString> {
+    const MAX_PASSPHRASE_BYTES: u64 = 1024 * 1024;
+    let mut passphrase = String::new();
+    reader
+        .take(MAX_PASSPHRASE_BYTES + 1)
+        .read_to_string(&mut passphrase)?;
+    if passphrase.len() as u64 > MAX_PASSPHRASE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "passphrase exceeds 1 MiB",
+        ));
+    }
+    if passphrase.ends_with('\n') {
+        passphrase.pop();
+        if passphrase.ends_with('\r') {
+            passphrase.pop();
+        }
+    }
+    if passphrase.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "secret snapshot passphrase cannot be empty",
+        ));
+    }
+    Ok(SecretString::from(passphrase))
 }
 
 pub fn write_snapshot(
@@ -103,8 +147,14 @@ pub fn read_snapshot(
 }
 
 pub fn write_local_environment(values: &BTreeMap<String, String>) -> io::Result<PathBuf> {
+    write_local_environment_at(&crate::state::config_dir(), values)
+}
+
+pub(crate) fn write_local_environment_at(
+    dir: &Path,
+    values: &BTreeMap<String, String>,
+) -> io::Result<PathBuf> {
     validate_values(values)?;
-    let dir = crate::state::config_dir();
     // A relative fallback (.config under the CWD) would scatter decrypted
     // secrets wherever the command happens to run — refuse it outright.
     if dir.is_relative() {
@@ -283,6 +333,27 @@ fn write_private(path: &Path, contents: &[u8]) -> io::Result<()> {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn piped_passphrase_preserves_tabs_and_decrypts_legacy_snapshots() {
+        let directory = tempdir().unwrap();
+        let snapshot = directory.path().join(STACK_SECRETS_FILE);
+        let original = SecretString::from("legacy\tpassphrase".to_string());
+        let values = BTreeMap::from([("TOKEN".to_string(), "example".to_string())]);
+        write_snapshot(&snapshot, &values, &original).unwrap();
+
+        let piped = passphrase_from_reader(&b"legacy\tpassphrase\r\n"[..]).unwrap();
+        assert_eq!(piped.expose_secret(), original.expose_secret());
+        assert_eq!(read_snapshot(&snapshot, piped).unwrap(), values);
+        assert_eq!(
+            passphrase_from_reader(&b"no trailing newline"[..])
+                .unwrap()
+                .expose_secret(),
+            "no trailing newline"
+        );
+        assert!(passphrase_from_reader(&b"\n"[..]).is_err());
+        assert!(passphrase_from_reader(&vec![b'x'; 1024 * 1024 + 1][..]).is_err());
+    }
 
     #[test]
     fn encrypted_snapshot_round_trip() {

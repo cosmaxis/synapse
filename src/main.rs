@@ -64,6 +64,9 @@ enum Commands {
     /// Capture, restore, and inspect portable AI stack state
     #[command(subcommand)]
     Stack(StackCommands),
+    /// Create, verify, and restore encrypted OMP backups
+    #[command(subcommand)]
+    Backup(BackupCommands),
     /// Manage the auto-update scheduler
     #[command(subcommand)]
     AutoUpdate(AutoUpdateCommands),
@@ -79,6 +82,9 @@ enum StackCommands {
         /// Encrypt portable MCP environment values into tracked secrets.age
         #[arg(long)]
         with_secrets: bool,
+        /// Read the passphrase from a pipe or file
+        #[arg(long, requires = "with_secrets")]
+        passphrase_stdin: bool,
     },
     /// Restore a captured stack
     Restore {
@@ -100,12 +106,70 @@ enum StackCommands {
         /// Decrypt tracked secrets.age into local shell environment
         #[arg(long)]
         with_secrets: bool,
+        /// Read the passphrase from a pipe or file after remote bootstrap
+        #[arg(long, requires = "with_secrets", conflicts_with = "remote")]
+        passphrase_stdin: bool,
     },
     /// Inspect a captured stack and missing environment variables
     Status {
         /// Captured stack directory; defaults inside Skillshare's Git root
         #[arg(long, value_name = "DIR")]
         input: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum BackupCommands {
+    /// Back up OMP state, Skillshare, and recovery credentials
+    Capture {
+        /// Destination outside the files being backed up
+        #[arg(long, value_name = "FILE")]
+        output: PathBuf,
+        /// Additional file or directory under HOME; may be repeated
+        #[arg(long, value_name = "PATH")]
+        include: Vec<PathBuf>,
+        /// Confirm OMP and other applications using its state are stopped
+        #[arg(long)]
+        confirm_stopped: bool,
+        /// Read the passphrase from a pipe or file without confirmation
+        #[arg(long)]
+        passphrase_stdin: bool,
+    },
+    /// Check the entire encrypted backup without restoring it
+    Verify {
+        /// Encrypted backup file
+        #[arg(long, value_name = "FILE")]
+        input: PathBuf,
+        /// Read the passphrase from a pipe or file
+        #[arg(long)]
+        passphrase_stdin: bool,
+        /// Allow decryption to use about 4 GiB of memory
+        #[arg(long)]
+        allow_high_memory: bool,
+    },
+    /// Restore an encrypted backup to its original home directory
+    Restore {
+        /// Encrypted backup file
+        #[arg(long, value_name = "FILE")]
+        input: PathBuf,
+        /// Confirm that the backup and its executable configuration are trusted
+        #[arg(long)]
+        trust: bool,
+        /// Move existing paths aside before restoring
+        #[arg(long)]
+        force: bool,
+        /// Confirm OMP and other applications using its state are stopped
+        #[arg(long)]
+        confirm_stopped: bool,
+        /// Restore macOS Keychains only while the original account is logged out
+        #[arg(long)]
+        restore_keychain: bool,
+        /// Read the passphrase from a pipe or file
+        #[arg(long)]
+        passphrase_stdin: bool,
+        /// Allow decryption to use about 4 GiB of memory
+        #[arg(long)]
+        allow_high_memory: bool,
     },
 }
 
@@ -143,13 +207,44 @@ fn main() {
         Some(Commands::Uninstall { package, all }) => {
             commands::uninstall::run(package.as_deref(), all)
         }
+        Some(Commands::Backup(sub)) => match sub {
+            BackupCommands::Capture {
+                output,
+                include,
+                confirm_stopped,
+                passphrase_stdin,
+            } => commands::backup::capture(&output, &include, confirm_stopped, passphrase_stdin),
+            BackupCommands::Verify {
+                input,
+                passphrase_stdin,
+                allow_high_memory,
+            } => commands::backup::verify(&input, passphrase_stdin, allow_high_memory),
+            BackupCommands::Restore {
+                input,
+                trust,
+                force,
+                confirm_stopped,
+                restore_keychain,
+                passphrase_stdin,
+                allow_high_memory,
+            } => commands::backup::restore(
+                &input,
+                trust,
+                force,
+                confirm_stopped,
+                restore_keychain,
+                passphrase_stdin,
+                allow_high_memory,
+            ),
+        },
         Some(Commands::Stack(sub)) => match sub {
             StackCommands::Capture {
                 output,
                 with_secrets,
+                passphrase_stdin,
             } => {
                 if with_secrets {
-                    commands::stack::capture_with_secrets(output.as_deref())
+                    commands::stack::capture_with_secrets(output.as_deref(), passphrase_stdin)
                 } else {
                     commands::stack::capture(output.as_deref())
                 }
@@ -161,6 +256,7 @@ fn main() {
                 trust,
                 force,
                 with_secrets,
+                passphrase_stdin,
             } => {
                 if with_secrets {
                     commands::stack::restore_with_secrets(
@@ -169,6 +265,7 @@ fn main() {
                         &git_root,
                         trust,
                         force,
+                        passphrase_stdin,
                     )
                 } else {
                     commands::stack::restore(
@@ -193,5 +290,38 @@ fn main() {
     if let Err(e) = result {
         eprintln!("error: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::Cli;
+    use clap::{error::ErrorKind, Parser};
+
+    #[test]
+    fn piped_stack_passphrase_cannot_reach_remote_bootstrap() {
+        let error = Cli::try_parse_from([
+            "synapse",
+            "stack",
+            "restore",
+            "--remote",
+            "https://example.com/stack.git",
+            "--with-secrets",
+            "--passphrase-stdin",
+        ])
+        .err()
+        .unwrap();
+        assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
+        assert!(Cli::try_parse_from([
+            "synapse",
+            "stack",
+            "restore",
+            "--input",
+            "/tmp/stack",
+            "--trust",
+            "--with-secrets",
+            "--passphrase-stdin",
+        ])
+        .is_ok());
     }
 }
