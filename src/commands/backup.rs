@@ -1366,7 +1366,9 @@ fn build_capture_for_home(
         )?;
     }
 
-    // Walk Skillshare config & sources (SkillsAgents / Mcp).
+    // Discover Skillshare configuration & sources BEFORE walking `skillshare_dir` so that
+    // `sources.mcp` (even when nested inside `~/.config/skillshare/`) is classified as `Mcp`
+    // rather than unconditionally captured under `SkillsAgents`.
     let skillshare_cfg_path = env::var_os("SYNAPSE_SKILLSHARE_CONFIG")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
@@ -1375,6 +1377,70 @@ fn build_capture_for_home(
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| config_parent.join("skillshare"));
+    let skillshare_needed = selected_categories.contains(&BackupCategory::SkillsAgents)
+        || selected_categories.contains(&BackupCategory::Mcp);
+    let ss_cfg_opt = match omp::load_skillshare_config_from(&skillshare_cfg_path, home) {
+        Ok(cfg) => cfg,
+        Err(err) if skillshare_needed => return Err(invalid(err)),
+        Err(_) => None,
+    };
+    let mut ss_paths: Vec<(PathBuf, BackupCategory)> = Vec::new();
+    if let Some(ss_cfg) = ss_cfg_opt {
+        if let Some(p) = &ss_cfg.mcp_source {
+            ss_paths.push((p.clone(), BackupCategory::Mcp));
+        }
+        if let Some(p) = &ss_cfg.skills_source {
+            ss_paths.push((p.clone(), BackupCategory::SkillsAgents));
+        }
+        if let Some(p) = &ss_cfg.agents_source {
+            ss_paths.push((p.clone(), BackupCategory::SkillsAgents));
+        }
+        if let Some(p) = &ss_cfg.extras_source {
+            ss_paths.push((p.clone(), BackupCategory::SkillsAgents));
+        }
+        if let Some(p) = &ss_cfg.git_root {
+            ss_paths.push((p.clone(), BackupCategory::SkillsAgents));
+        }
+        // Also capture any individual extra sources from config.yaml.
+        let extra_list = match skillshare_sources(&skillshare_cfg_path, home) {
+            Ok(list) => list,
+            Err(err) if skillshare_needed => return Err(err),
+            Err(_) => Vec::new(),
+        };
+        for p in extra_list {
+            if !ss_paths.iter().any(|(existing, _)| existing == &p) {
+                ss_paths.push((p, BackupCategory::SkillsAgents));
+            }
+        }
+    }
+    for (src, cat) in &ss_paths {
+        if *cat != BackupCategory::Mcp || !path_exists(src)? {
+            continue;
+        }
+        if relative_to_home(home, src).is_err() {
+            non_migratable_set.insert(NonMigratableNotice {
+                source_file: relative_to_home(home, &skillshare_cfg_path)
+                    .unwrap_or_else(|_| skillshare_cfg_path.clone()),
+                path: src.display().to_string(),
+                reason: "Skillshare source path is outside HOME and cannot be captured".to_string(),
+            });
+            continue;
+        }
+        walk_categorized_tree(
+            home,
+            src,
+            &omp_rel,
+            *cat,
+            &selected_categories,
+            false,
+            &mut visited_paths,
+            &mut planned_files,
+            &mut skipped_counts,
+            &mut omitted_runtime_sockets,
+            &mut non_migratable_set,
+            &mut reauth_set,
+        )?;
+    }
     if path_exists(&skillshare_dir)? {
         walk_categorized_tree(
             home,
@@ -1391,70 +1457,33 @@ fn build_capture_for_home(
             &mut reauth_set,
         )?;
     }
-    let skillshare_needed = selected_categories.contains(&BackupCategory::SkillsAgents)
-        || selected_categories.contains(&BackupCategory::Mcp);
-    let ss_cfg_opt = match omp::load_skillshare_config_from(&skillshare_cfg_path, home) {
-        Ok(cfg) => cfg,
-        Err(err) if skillshare_needed => return Err(invalid(err)),
-        Err(_) => None,
-    };
-    if let Some(ss_cfg) = ss_cfg_opt {
-        let mut ss_paths: Vec<(PathBuf, BackupCategory)> = Vec::new();
-        if let Some(p) = &ss_cfg.skills_source {
-            ss_paths.push((p.clone(), BackupCategory::SkillsAgents));
+    for (src, cat) in ss_paths {
+        if cat == BackupCategory::Mcp || !path_exists(&src)? {
+            continue;
         }
-        if let Some(p) = &ss_cfg.agents_source {
-            ss_paths.push((p.clone(), BackupCategory::SkillsAgents));
+        if relative_to_home(home, &src).is_err() {
+            non_migratable_set.insert(NonMigratableNotice {
+                source_file: relative_to_home(home, &skillshare_cfg_path)
+                    .unwrap_or_else(|_| skillshare_cfg_path.clone()),
+                path: src.display().to_string(),
+                reason: "Skillshare source path is outside HOME and cannot be captured".to_string(),
+            });
+            continue;
         }
-        if let Some(p) = &ss_cfg.extras_source {
-            ss_paths.push((p.clone(), BackupCategory::SkillsAgents));
-        }
-        if let Some(p) = &ss_cfg.mcp_source {
-            ss_paths.push((p.clone(), BackupCategory::Mcp));
-        }
-        if let Some(p) = &ss_cfg.git_root {
-            ss_paths.push((p.clone(), BackupCategory::SkillsAgents));
-        }
-        // Also capture any individual extra sources from config.yaml.
-        let extra_list = match skillshare_sources(&skillshare_cfg_path, home) {
-            Ok(list) => list,
-            Err(err) if skillshare_needed => return Err(err),
-            Err(_) => Vec::new(),
-        };
-        for p in extra_list {
-            if !ss_paths.iter().any(|(existing, _)| existing == &p) {
-                ss_paths.push((p, BackupCategory::SkillsAgents));
-            }
-        }
-        for (src, cat) in ss_paths {
-            if !path_exists(&src)? {
-                continue;
-            }
-            if relative_to_home(home, &src).is_err() {
-                non_migratable_set.insert(NonMigratableNotice {
-                    source_file: relative_to_home(home, &skillshare_cfg_path)
-                        .unwrap_or_else(|_| skillshare_cfg_path.clone()),
-                    path: src.display().to_string(),
-                    reason: "Skillshare source path is outside HOME and cannot be captured"
-                        .to_string(),
-                });
-                continue;
-            }
-            walk_categorized_tree(
-                home,
-                &src,
-                &omp_rel,
-                cat,
-                &selected_categories,
-                false,
-                &mut visited_paths,
-                &mut planned_files,
-                &mut skipped_counts,
-                &mut omitted_runtime_sockets,
-                &mut non_migratable_set,
-                &mut reauth_set,
-            )?;
-        }
+        walk_categorized_tree(
+            home,
+            &src,
+            &omp_rel,
+            cat,
+            &selected_categories,
+            false,
+            &mut visited_paths,
+            &mut planned_files,
+            &mut skipped_counts,
+            &mut omitted_runtime_sockets,
+            &mut non_migratable_set,
+            &mut reauth_set,
+        )?;
     }
 
     // Walk portable Synapse tool config (ToolConfig) — NEVER state.json, .lock, logs, or secrets.env!
@@ -2061,6 +2090,7 @@ fn inspect_single_mcp_file(
     // Collect referenced env variables AND externalize any literal secrets in mcp.json.
     let mut referenced_vars: BTreeSet<String> = BTreeSet::new();
     collect_mcp_env_refs(&doc, &mut referenced_vars);
+    collect_bare_mcp_env_refs(&doc, &mut referenced_vars);
 
     let mut literal_secrets: BTreeMap<String, String> = BTreeMap::new();
     let sanitized = externalize_literal_mcp_secrets(profile_name, &mut doc, &mut literal_secrets);
@@ -2204,6 +2234,44 @@ fn collect_mcp_env_refs(value: &Value, out: &mut BTreeSet<String>) {
     }
 }
 
+fn is_bare_env_map_ref(key: &str, text: &str) -> bool {
+    let trimmed = text.trim();
+    !is_non_secret_builtin_env(trimmed)
+        && secrets::valid_env_name(trimmed)
+        && (trimmed == key || trimmed.starts_with("SYNAPSE_MCP_"))
+}
+
+fn collect_bare_mcp_env_refs(doc: &Value, out: &mut BTreeSet<String>) {
+    let Some(servers) = doc.get("mcpServers").and_then(Value::as_object) else {
+        return;
+    };
+    for server_val in servers.values() {
+        let Some(server) = server_val.as_object() else {
+            continue;
+        };
+        if let Some(env_map) = server.get("env").and_then(Value::as_object) {
+            for (key, val) in env_map {
+                if let Some(text) = val.as_str() {
+                    if is_bare_env_map_ref(key, text) {
+                        out.insert(text.trim().to_string());
+                    }
+                }
+            }
+        }
+        if let Some(headers) = server.get("headers").and_then(Value::as_object) {
+            for val in headers.values() {
+                if let Some(text) = val.as_str() {
+                    let trimmed = text.trim();
+                    let token = trimmed.strip_prefix("Bearer ").unwrap_or(trimmed).trim();
+                    if token.starts_with("SYNAPSE_MCP_") && secrets::valid_env_name(token) {
+                        out.insert(token.to_string());
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn is_secret_like_key(key: &str) -> bool {
     let upper = key.to_ascii_uppercase();
     [
@@ -2297,7 +2365,7 @@ fn is_supported_env_reference(text: &str) -> bool {
     if let Some(name) = token.strip_prefix('$') {
         return secrets::valid_env_name(name);
     }
-    false
+    token.starts_with("SYNAPSE_MCP_") && secrets::valid_env_name(token)
 }
 
 fn externalize_literal_mcp_secrets(
@@ -2318,7 +2386,11 @@ fn externalize_literal_mcp_secrets(
                 let Some(text) = val.as_str() else {
                     continue;
                 };
-                if text.is_empty() || is_supported_env_reference(text) || !is_secret_like_key(key) {
+                if text.is_empty()
+                    || is_supported_env_reference(text)
+                    || is_bare_env_map_ref(key, text)
+                    || !is_secret_like_key(key)
+                {
                     continue;
                 }
                 let env_name =
@@ -2728,6 +2800,7 @@ fn walk_omp_tree(
                     true,
                     None,
                     selected_categories.contains(&BackupCategory::OmpProfiles),
+                    false,
                     visited,
                     planned,
                     skipped_counts,
@@ -2818,6 +2891,7 @@ fn walk_omp_tree(
                 .get(path.strip_prefix(home).unwrap_or(&path))
                 .cloned(),
             selected_categories.contains(&category),
+            false,
             visited,
             planned,
             skipped_counts,
@@ -2923,6 +2997,7 @@ fn walk_extra_omp_root(
             ftype.is_symlink(),
             override_bytes,
             selected_categories.contains(&category),
+            false,
             visited,
             planned,
             skipped_counts,
@@ -3017,6 +3092,7 @@ fn walk_categorized_tree(
             ftype.is_symlink(),
             None,
             include,
+            force_include,
             visited,
             planned,
             skipped_counts,
@@ -3033,6 +3109,7 @@ fn record_candidate_file(
     is_symlink: bool,
     override_bytes: Option<Vec<u8>>,
     include: bool,
+    force_include: bool,
     visited: &mut BTreeMap<PathBuf, Option<(BackupCategory, u64)>>,
     planned: &mut Vec<PlannedFile>,
     skipped_counts: &mut BTreeMap<BackupCategory, (usize, u64)>,
@@ -3046,14 +3123,15 @@ fn record_candidate_file(
         match visited.get(&relative) {
             // Already scheduled for inclusion.
             Some(None) => return,
-            // Previously scanned only as excluded; promote it into planned and undo skipped stats.
-            Some(Some((prev_cat, prev_bytes))) => {
+            // Previously scanned as excluded; only promote when explicitly forced (`--include`).
+            Some(Some((prev_cat, prev_bytes))) if force_include => {
                 if let Some(entry) = skipped_counts.get_mut(prev_cat) {
                     entry.0 = entry.0.saturating_sub(1);
                     entry.1 = entry.1.saturating_sub(*prev_bytes);
                 }
                 visited.insert(relative.clone(), None);
             }
+            Some(Some(_)) => return,
             None => {
                 visited.insert(relative.clone(), None);
             }
@@ -3138,6 +3216,7 @@ fn collect_intra_home_link_chain(
                         true,
                         None,
                         include,
+                        false,
                         visited,
                         planned,
                         skipped_counts,
@@ -3923,23 +4002,45 @@ fn validate_restore_profile_filter(
 }
 
 fn entry_profile_name(rel: &Path, manifest: &ManifestV2) -> Option<String> {
+    let mut best: Option<((usize, bool), &str)> = None;
     for profile in &manifest.profiles {
-        if rel == profile.relative_path || rel.starts_with(&profile.relative_path) {
-            return Some(profile.name.clone());
-        }
-        if let Some(target_rel) = &profile.target_relative_path {
-            if rel == target_rel || rel.starts_with(target_rel) {
-                return Some(profile.name.clone());
+        for candidate in
+            std::iter::once(&profile.relative_path).chain(profile.target_relative_path.iter())
+        {
+            if rel == candidate || rel.starts_with(candidate) {
+                let score = (
+                    candidate.components().count(),
+                    profile.name != omp::DEFAULT_PROFILE,
+                );
+                if best.is_none_or(|(best_score, _)| score > best_score) {
+                    best = Some((score, profile.name.as_str()));
+                }
             }
         }
     }
-    let under_omp = rel.strip_prefix(&manifest.omp).ok()?;
-    if let Ok(after_profiles) = under_omp.strip_prefix("profiles") {
-        if let Some(Component::Normal(p)) = after_profiles.components().next() {
-            return Some(p.to_string_lossy().into_owned());
+    if let Some((_, name)) = best {
+        if name != omp::DEFAULT_PROFILE {
+            return Some(name.to_string());
         }
     }
-    Some(omp::DEFAULT_PROFILE.to_string())
+    let default_target = manifest
+        .profiles
+        .iter()
+        .find(|p| p.name == omp::DEFAULT_PROFILE)
+        .and_then(|p| p.target_relative_path.as_deref());
+    let under_omp = rel
+        .strip_prefix(&manifest.omp)
+        .ok()
+        .or_else(|| default_target.and_then(|target| rel.strip_prefix(target).ok()));
+    if let Some(under_omp) = under_omp {
+        if let Ok(after_profiles) = under_omp.strip_prefix("profiles") {
+            if let Some(Component::Normal(p)) = after_profiles.components().next() {
+                return Some(p.to_string_lossy().into_owned());
+            }
+        }
+        return Some(omp::DEFAULT_PROFILE.to_string());
+    }
+    best.map(|(_, name)| name.to_string())
 }
 
 fn is_custom_included(entry: &CapturedEntry, manifest: &ManifestV2) -> bool {
@@ -8684,5 +8785,343 @@ mod tests {
         .err()
         .expect("invalid skillshare config.yaml must fail capture");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn restore_profile_filter_matches_named_profile_before_default_root() {
+        let _lock = crate::test_utils::XDG_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _snap =
+            EnvSnapshot::capture(&["SYNAPSE_SKILLSHARE_CONFIG", "OMP_PROFILE", "PI_PROFILE"]);
+        env::remove_var("SYNAPSE_SKILLSHARE_CONFIG");
+        env::remove_var("OMP_PROFILE");
+        env::remove_var("PI_PROFILE");
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let src_home = dir.path().join("src");
+        fs::create_dir_all(src_home.join(".omp/agent")).unwrap();
+        fs::create_dir_all(src_home.join(".omp/profiles/work/agent")).unwrap();
+        fs::write(
+            src_home.join(".omp/agent/settings.json"),
+            r#"{"theme":"src-default"}"#,
+        )
+        .unwrap();
+        fs::write(
+            src_home.join(".omp/profiles/work/agent/settings.json"),
+            r#"{"theme":"src-work"}"#,
+        )
+        .unwrap();
+        let src_home = src_home.canonicalize().unwrap();
+
+        let backup = dir.path().join("multi.age");
+        let built = build_capture_for_home(
+            &src_home,
+            &src_home.join(".config/synapse"),
+            &BTreeMap::new(),
+            &CaptureOptions {
+                output: Some(backup.clone()),
+                ..CaptureOptions::default()
+            },
+        )
+        .unwrap();
+        capture_v2_to(&backup, &built, passphrase()).unwrap();
+
+        // Restore ONLY `--profile work` with `--force`: default settings must NOT be overwritten.
+        let target_work = dir.path().join("target_work");
+        fs::create_dir_all(target_work.join(".omp/agent")).unwrap();
+        fs::create_dir_all(target_work.join(".omp/profiles/work/agent")).unwrap();
+        let target_work = target_work.canonicalize().unwrap();
+        fs::write(
+            target_work.join(".omp/agent/settings.json"),
+            r#"{"theme":"keep-default"}"#,
+        )
+        .unwrap();
+        fs::write(
+            target_work.join(".omp/profiles/work/agent/settings.json"),
+            r#"{"theme":"old-work"}"#,
+        )
+        .unwrap();
+
+        restore_any_from(
+            &backup,
+            &target_work,
+            &target_work.join(".config/synapse"),
+            passphrase(),
+            &RestoreOptions {
+                profiles: vec!["work".to_string()],
+                trust: true,
+                force: true,
+                confirm_stopped: true,
+                ..RestoreOptions::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            fs::read_to_string(target_work.join(".omp/profiles/work/agent/settings.json")).unwrap(),
+            r#"{"theme":"src-work"}"#
+        );
+        assert_eq!(
+            fs::read_to_string(target_work.join(".omp/agent/settings.json")).unwrap(),
+            r#"{"theme":"keep-default"}"#
+        );
+
+        // Restore ONLY `--profile default` with `--force`: work settings must NOT be overwritten.
+        let target_default = dir.path().join("target_default");
+        fs::create_dir_all(target_default.join(".omp/agent")).unwrap();
+        fs::create_dir_all(target_default.join(".omp/profiles/work/agent")).unwrap();
+        let target_default = target_default.canonicalize().unwrap();
+        fs::write(
+            target_default.join(".omp/agent/settings.json"),
+            r#"{"theme":"old-default"}"#,
+        )
+        .unwrap();
+        fs::write(
+            target_default.join(".omp/profiles/work/agent/settings.json"),
+            r#"{"theme":"keep-work"}"#,
+        )
+        .unwrap();
+
+        restore_any_from(
+            &backup,
+            &target_default,
+            &target_default.join(".config/synapse"),
+            passphrase(),
+            &RestoreOptions {
+                profiles: vec!["default".to_string()],
+                trust: true,
+                force: true,
+                confirm_stopped: true,
+                ..RestoreOptions::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            fs::read_to_string(target_default.join(".omp/agent/settings.json")).unwrap(),
+            r#"{"theme":"src-default"}"#
+        );
+        assert_eq!(
+            fs::read_to_string(target_default.join(".omp/profiles/work/agent/settings.json"))
+                .unwrap(),
+            r#"{"theme":"keep-work"}"#
+        );
+    }
+
+    #[test]
+    fn skillshare_mcp_source_inside_config_dir_is_classified_as_mcp() {
+        let _lock = crate::test_utils::XDG_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _snap =
+            EnvSnapshot::capture(&["SYNAPSE_SKILLSHARE_CONFIG", "OMP_PROFILE", "PI_PROFILE"]);
+        env::remove_var("SYNAPSE_SKILLSHARE_CONFIG");
+        env::remove_var("OMP_PROFILE");
+        env::remove_var("PI_PROFILE");
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        fs::create_dir_all(home.join(".omp")).unwrap();
+        fs::create_dir_all(home.join(".config/skillshare/skills/alpha")).unwrap();
+        fs::write(
+            home.join(".config/skillshare/config.yaml"),
+            "sources:\n  skills: skills\n  mcp: mcp.yaml\n",
+        )
+        .unwrap();
+        fs::write(
+            home.join(".config/skillshare/skills/alpha/SKILL.md"),
+            "# Alpha\n",
+        )
+        .unwrap();
+        fs::write(home.join(".config/skillshare/mcp.yaml"), "servers: []\n").unwrap();
+        let home = home.canonicalize().unwrap();
+
+        // 1. Capture with `--exclude-category mcp`: `mcp.yaml` must be excluded!
+        let no_mcp = build_capture_for_home(
+            &home,
+            &home.join(".config/synapse"),
+            &BTreeMap::new(),
+            &CaptureOptions {
+                output: Some(dir.path().join("no-mcp.age")),
+                exclude_categories: vec![BackupCategory::Mcp],
+                ..CaptureOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            !no_mcp
+                .manifest
+                .entries
+                .iter()
+                .any(|e| e.relative == Path::new(".config/skillshare/mcp.yaml")),
+            "Skillshare sources.mcp must be excluded when Mcp category is excluded"
+        );
+        assert!(no_mcp
+            .manifest
+            .entries
+            .iter()
+            .any(|e| e.relative == Path::new(".config/skillshare/skills/alpha/SKILL.md")));
+
+        // 2. Capture essentials: `mcp.yaml` must be tagged `BackupCategory::Mcp` and restorable via `--only-category mcp`.
+        let backup = dir.path().join("full-essentials.age");
+        let built = build_capture_for_home(
+            &home,
+            &home.join(".config/synapse"),
+            &BTreeMap::new(),
+            &CaptureOptions {
+                output: Some(backup.clone()),
+                ..CaptureOptions::default()
+            },
+        )
+        .unwrap();
+        let mcp_entry = built
+            .manifest
+            .entries
+            .iter()
+            .find(|e| e.relative == Path::new(".config/skillshare/mcp.yaml"))
+            .expect("mcp.yaml must be captured");
+        assert_eq!(mcp_entry.category, BackupCategory::Mcp);
+        capture_v2_to(&backup, &built, passphrase()).unwrap();
+
+        let target = dir.path().join("target_mcp_only");
+        fs::create_dir_all(&target).unwrap();
+        let target = target.canonicalize().unwrap();
+        restore_any_from(
+            &backup,
+            &target,
+            &target.join(".config/synapse"),
+            passphrase(),
+            &RestoreOptions {
+                only_categories: Some(vec![BackupCategory::Mcp]),
+                trust: true,
+                confirm_stopped: true,
+                ..RestoreOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(target.join(".config/skillshare/mcp.yaml").exists());
+        assert!(!target
+            .join(".config/skillshare/skills/alpha/SKILL.md")
+            .exists());
+    }
+
+    #[test]
+    fn bare_mcp_env_references_are_resolved_and_preserved() {
+        let _lock = crate::test_utils::XDG_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _snap = EnvSnapshot::capture(&[
+            "SYNAPSE_SKILLSHARE_CONFIG",
+            "OMP_PROFILE",
+            "PI_PROFILE",
+            "API_KEY",
+            "SYNAPSE_MCP_SVC_ENV_SCOPED_TOKEN",
+        ]);
+        env::remove_var("SYNAPSE_SKILLSHARE_CONFIG");
+        env::remove_var("OMP_PROFILE");
+        env::remove_var("PI_PROFILE");
+        env::set_var("API_KEY", "real-api-key-value");
+        env::set_var("SYNAPSE_MCP_SVC_ENV_SCOPED_TOKEN", "real-scoped-secret");
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let src_home = dir.path().join("src");
+        fs::create_dir_all(src_home.join(".omp/agent")).unwrap();
+        let mcp_json = serde_json::json!({
+            "mcpServers": {
+                "svc": {
+                    "command": "node",
+                    "env": {
+                        "API_KEY": "API_KEY",
+                        "SCOPED_TOKEN": "SYNAPSE_MCP_SVC_ENV_SCOPED_TOKEN",
+                        "LITERAL_TOKEN": "literal-inline-secret"
+                    }
+                }
+            }
+        });
+        fs::write(
+            src_home.join(".omp/agent/mcp.json"),
+            serde_json::to_string_pretty(&mcp_json).unwrap(),
+        )
+        .unwrap();
+        let src_home = src_home.canonicalize().unwrap();
+
+        let backup = dir.path().join("bare-refs.age");
+        let built = build_capture_for_home(
+            &src_home,
+            &src_home.join(".config/synapse"),
+            &BTreeMap::new(),
+            &CaptureOptions {
+                output: Some(backup.clone()),
+                with_secrets: true,
+                ..CaptureOptions::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            built
+                .manifest
+                .mcp_secrets
+                .get("API_KEY")
+                .map(String::as_str),
+            Some("real-api-key-value")
+        );
+        assert_eq!(
+            built
+                .manifest
+                .mcp_secrets
+                .get("SYNAPSE_MCP_SVC_ENV_SCOPED_TOKEN")
+                .map(String::as_str),
+            Some("real-scoped-secret")
+        );
+        let literal_var = built
+            .manifest
+            .mcp_secrets
+            .iter()
+            .find_map(|(k, v)| (v == "literal-inline-secret").then(|| k.clone()))
+            .expect("literal secret must still be externalized");
+
+        capture_v2_to(&backup, &built, passphrase()).unwrap();
+
+        let target_home = dir.path().join("target");
+        fs::create_dir_all(&target_home).unwrap();
+        let target_home = target_home.canonicalize().unwrap();
+        let target_config = target_home.join(".config/synapse");
+        restore_any_from(
+            &backup,
+            &target_home,
+            &target_config,
+            passphrase(),
+            &RestoreOptions {
+                with_secrets: true,
+                trust: true,
+                confirm_stopped: true,
+                ..RestoreOptions::default()
+            },
+        )
+        .unwrap();
+
+        let restored_doc: Value = serde_json::from_str(
+            &fs::read_to_string(target_home.join(".omp/agent/mcp.json")).unwrap(),
+        )
+        .unwrap();
+        let restored_env = restored_doc["mcpServers"]["svc"]["env"]
+            .as_object()
+            .unwrap();
+        assert_eq!(restored_env["API_KEY"].as_str(), Some("API_KEY"));
+        assert_eq!(
+            restored_env["SCOPED_TOKEN"].as_str(),
+            Some("SYNAPSE_MCP_SVC_ENV_SCOPED_TOKEN")
+        );
+        assert_eq!(
+            restored_env["LITERAL_TOKEN"].as_str(),
+            Some(format!("${{{literal_var}}}").as_str())
+        );
+
+        let secrets_env = fs::read_to_string(target_config.join("secrets.env")).unwrap();
+        assert!(secrets_env.contains("API_KEY='real-api-key-value'"));
+        assert!(secrets_env.contains("SYNAPSE_MCP_SVC_ENV_SCOPED_TOKEN='real-scoped-secret'"));
+        assert!(secrets_env.contains(&format!("{literal_var}='literal-inline-secret'")));
     }
 }
