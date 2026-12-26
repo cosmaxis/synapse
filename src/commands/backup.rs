@@ -1363,6 +1363,7 @@ fn build_capture_for_home(
             &mut omitted_runtime_sockets,
             &mut non_migratable_set,
             &mut reauth_set,
+            &mut extra_symlink_targets,
         )?;
     }
 
@@ -1631,38 +1632,46 @@ fn build_capture_for_home(
 
     // Follow any intra-home symlink targets discovered inside selected categories
     // (for example, a symlinked profile dir or `.omp/skills -> ~/.config/skillshare/skills`).
-    for (target_path, maybe_cat) in extra_symlink_targets {
-        if path_exists(&target_path)? && relative_to_home(home, &target_path).is_ok() {
-            match maybe_cat {
-                Some(cat) => walk_categorized_tree(
-                    home,
-                    &target_path,
-                    &omp_rel,
-                    cat,
-                    &selected_categories,
-                    false,
-                    &mcp_overrides,
-                    &mut visited_paths,
-                    &mut planned_files,
-                    &mut skipped_counts,
-                    &mut omitted_runtime_sockets,
-                    &mut non_migratable_set,
-                    &mut reauth_set,
-                )?,
-                None => walk_extra_omp_root(
-                    home,
-                    &target_path,
-                    &omp_rel,
-                    None,
-                    &selected_categories,
-                    &mcp_overrides,
-                    &mut visited_paths,
-                    &mut planned_files,
-                    &mut skipped_counts,
-                    &mut omitted_runtime_sockets,
-                    &mut non_migratable_set,
-                    &mut reauth_set,
-                )?,
+    let mut seen_extra_targets: BTreeSet<(PathBuf, Option<BackupCategory>)> = BTreeSet::new();
+    while !extra_symlink_targets.is_empty() {
+        let batch = std::mem::take(&mut extra_symlink_targets);
+        for (target_path, maybe_cat) in batch {
+            if !seen_extra_targets.insert((target_path.clone(), maybe_cat)) {
+                continue;
+            }
+            if path_exists(&target_path)? && relative_to_home(home, &target_path).is_ok() {
+                match maybe_cat {
+                    Some(cat) => walk_categorized_tree(
+                        home,
+                        &target_path,
+                        &omp_rel,
+                        cat,
+                        &selected_categories,
+                        false,
+                        &mcp_overrides,
+                        &mut visited_paths,
+                        &mut planned_files,
+                        &mut skipped_counts,
+                        &mut omitted_runtime_sockets,
+                        &mut non_migratable_set,
+                        &mut reauth_set,
+                    )?,
+                    None => walk_extra_omp_root(
+                        home,
+                        &target_path,
+                        &omp_rel,
+                        None,
+                        &selected_categories,
+                        &mcp_overrides,
+                        &mut visited_paths,
+                        &mut planned_files,
+                        &mut skipped_counts,
+                        &mut omitted_runtime_sockets,
+                        &mut non_migratable_set,
+                        &mut reauth_set,
+                        &mut extra_symlink_targets,
+                    )?,
+                }
             }
         }
     }
@@ -2277,7 +2286,43 @@ fn collect_bare_mcp_env_refs(doc: &Value, out: &mut BTreeSet<String>) {
                 }
             }
         }
+        for container in ["auth", "oauth"] {
+            if let Some(obj) = server.get(container).and_then(Value::as_object) {
+                for val in obj.values() {
+                    if let Some(text) = val.as_str() {
+                        let trimmed = text.trim();
+                        if trimmed.starts_with("SYNAPSE_MCP_") && secrets::valid_env_name(trimmed) {
+                            out.insert(trimmed.to_string());
+                        }
+                    }
+                }
+            }
+        }
     }
+}
+
+fn is_sensitive_auth_field(name: &str) -> bool {
+    let normalized: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect();
+    matches!(
+        normalized.as_str(),
+        "authorization"
+            | "cookie"
+            | "password"
+            | "secret"
+            | "clientsecret"
+            | "token"
+            | "accesstoken"
+            | "refreshtoken"
+            | "apikey"
+            | "privatekey"
+            | "credential"
+            | "awsaccesskeyid"
+            | "awssecretaccesskey"
+    )
 }
 
 fn is_secret_like_key(key: &str) -> bool {
@@ -2434,6 +2479,33 @@ fn externalize_literal_mcp_secrets(
                         continue;
                     }
                 }
+                extracted.insert(env_name.clone(), text.to_string());
+                *val = Value::String(format!("${{{env_name}}}"));
+                changed = true;
+            }
+        }
+        for container in ["auth", "oauth"] {
+            let field_kind = if container == "auth" { "AUTH" } else { "OAUTH" };
+            let Some(obj) = server.get_mut(container).and_then(Value::as_object_mut) else {
+                continue;
+            };
+            for (field_name, val) in obj.iter_mut() {
+                if !is_sensitive_auth_field(field_name) {
+                    continue;
+                }
+                let Some(text) = val.as_str() else {
+                    continue;
+                };
+                if text.is_empty() || is_supported_env_reference(text) {
+                    continue;
+                }
+                let env_name = unique_namespaced_secret_var(
+                    profile_name,
+                    server_name,
+                    field_kind,
+                    field_name,
+                    extracted,
+                );
                 extracted.insert(env_name.clone(), text.to_string());
                 *val = Value::String(format!("${{{env_name}}}"));
                 changed = true;
@@ -2695,12 +2767,52 @@ fn walk_omp_tree(
     extra_symlink_targets: &mut Vec<(PathBuf, Option<BackupCategory>)>,
 ) -> io::Result<()> {
     let mut pending = vec![omp_dir.to_path_buf()];
+    let mut visited_root_target = false;
     while let Some(path) = pending.pop() {
         let rel = match path.strip_prefix(home) {
             Ok(r) => clean_relative_path(r)?,
             Err(_) => continue,
         };
-        if rel == omp_rel {
+        if path == omp_dir || rel == omp_rel {
+            let root_meta = match fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err),
+            };
+            if root_meta.file_type().is_symlink() {
+                if !visited_root_target {
+                    visited_root_target = true;
+                    if let Some(canonical_target) = collect_intra_home_link_chain(
+                        &path,
+                        home,
+                        BackupCategory::OmpProfiles,
+                        selected_categories.contains(&BackupCategory::OmpProfiles),
+                        visited,
+                        planned,
+                        skipped_counts,
+                    )? {
+                        let target_in_home = relative_to_home(home, &canonical_target)
+                            .map(|r| home.join(r))
+                            .unwrap_or(canonical_target);
+                        if target_in_home != path {
+                            pending.push(target_in_home);
+                        }
+                    }
+                }
+                record_candidate_file(
+                    rel,
+                    BackupCategory::OmpProfiles,
+                    root_meta,
+                    true,
+                    None,
+                    selected_categories.contains(&BackupCategory::OmpProfiles),
+                    false,
+                    visited,
+                    planned,
+                    skipped_counts,
+                );
+                continue;
+            }
             for entry in fs::read_dir(&path)? {
                 pending.push(entry?.path());
             }
@@ -2922,12 +3034,20 @@ fn walk_extra_omp_root(
     omitted_runtime_sockets: &mut usize,
     non_migratable: &mut BTreeSet<NonMigratableNotice>,
     reauth: &mut BTreeSet<ReauthItem>,
+    extra_symlink_targets: &mut Vec<(PathBuf, Option<BackupCategory>)>,
 ) -> io::Result<()> {
     let mut pending = vec![root.to_path_buf()];
+    let mut visited_dirs: BTreeSet<PathBuf> = BTreeSet::new();
     while let Some(path) = pending.pop() {
-        let rel = match relative_to_home(home, &path) {
-            Ok(r) => r,
-            Err(_) => continue,
+        let rel = match path.strip_prefix(home) {
+            Ok(r) => match clean_relative_path(r) {
+                Ok(c) => c,
+                Err(_) => continue,
+            },
+            Err(_) => match relative_to_home(home, &path) {
+                Ok(c) => c,
+                Err(_) => continue,
+            },
         };
         if omp::is_ephemeral_runtime_path(&rel, omp_rel) {
             *omitted_runtime_sockets += 1;
@@ -2949,8 +3069,11 @@ fn walk_extra_omp_root(
                 entry.1 = entry.1.saturating_add(bytes);
                 continue;
             }
-            for entry in fs::read_dir(&path)? {
-                pending.push(entry?.path());
+            let dir_key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if visited_dirs.insert(dir_key) {
+                for entry in fs::read_dir(&path)? {
+                    pending.push(entry?.path());
+                }
             }
             continue;
         }
@@ -2972,12 +3095,37 @@ fn walk_extra_omp_root(
                     *omitted_runtime_sockets += 1;
                     continue;
                 }
-                if !target.starts_with(home) && selected_categories.contains(&category) {
-                    non_migratable.insert(NonMigratableNotice {
-                        source_file: rel.clone(),
-                        path: target.display().to_string(),
-                        reason: "symlink target is outside HOME".to_string(),
-                    });
+                if !target.starts_with(home) {
+                    if selected_categories.contains(&category) {
+                        non_migratable.insert(NonMigratableNotice {
+                            source_file: rel.clone(),
+                            path: target.display().to_string(),
+                            reason: "symlink target is outside HOME".to_string(),
+                        });
+                    }
+                } else if selected_categories.contains(&category) {
+                    if target.starts_with(home.join("Library/Keychains")) {
+                        return Err(invalid(format!(
+                            "link {} depends on Keychain files that are skipped by default",
+                            path.display()
+                        )));
+                    }
+                    if let Some(canonical_target) = collect_intra_home_link_chain(
+                        &path,
+                        home,
+                        category,
+                        true,
+                        visited,
+                        planned,
+                        skipped_counts,
+                    )? {
+                        let scheduled_cat = if path == root {
+                            forced_category
+                        } else {
+                            Some(category)
+                        };
+                        extra_symlink_targets.push((canonical_target, scheduled_cat));
+                    }
                 }
             }
         } else if !ftype.is_file() {
@@ -2997,7 +3145,11 @@ fn walk_extra_omp_root(
                 reason: "Provider OAuth/session token may require signing in again".to_string(),
             });
         }
-        let override_bytes = mcp_overrides.get(&rel).cloned();
+        let override_bytes = if ftype.is_symlink() {
+            None
+        } else {
+            mcp_overrides.get(&rel).cloned()
+        };
         record_candidate_file(
             rel,
             category,
@@ -9401,5 +9553,312 @@ mod tests {
         let env_text = fs::read_to_string(cfg_work.join("secrets.env")).unwrap();
         assert!(env_text.contains("OMP_PROFILE='work'"));
         assert!(env_text.contains("PI_PROFILE='work'"));
+    }
+
+    #[test]
+    fn symlinked_omp_root_classifies_contents_individually_and_excludes_non_essentials() {
+        let _lock = crate::test_utils::XDG_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _snap =
+            EnvSnapshot::capture(&["SYNAPSE_SKILLSHARE_CONFIG", "OMP_PROFILE", "PI_PROFILE"]);
+        env::remove_var("SYNAPSE_SKILLSHARE_CONFIG");
+        env::remove_var("OMP_PROFILE");
+        env::remove_var("PI_PROFILE");
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let src_home = dir.path().join("src");
+        fs::create_dir_all(src_home.join("dotfiles/omp/agent")).unwrap();
+        fs::create_dir_all(src_home.join("dotfiles/omp/sessions")).unwrap();
+        fs::create_dir_all(src_home.join("dotfiles/omp/caches")).unwrap();
+        fs::create_dir_all(src_home.join("dotfiles/omp/profiles/work/agent")).unwrap();
+        fs::write(src_home.join("dotfiles/omp/agent/settings.json"), "{}").unwrap();
+        fs::write(
+            src_home.join("dotfiles/omp/agent/auth.json"),
+            r#"{"token":"secret-oauth"}"#,
+        )
+        .unwrap();
+        fs::write(src_home.join("dotfiles/omp/sessions/s1.jsonl"), "{}").unwrap();
+        fs::write(src_home.join("dotfiles/omp/caches/c1.bin"), "cache").unwrap();
+        fs::write(
+            src_home.join("dotfiles/omp/profiles/work/agent/settings.json"),
+            r#"{"work":true}"#,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(Path::new("dotfiles/omp"), src_home.join(".omp")).unwrap();
+        let src_home = src_home.canonicalize().unwrap();
+
+        let backup = dir.path().join("symlink-omp-root.age");
+        let built = build_capture_for_home(
+            &src_home,
+            &src_home.join(".config/synapse"),
+            &BTreeMap::new(),
+            &CaptureOptions {
+                output: Some(backup.clone()),
+                profiles: vec!["default".to_string()],
+                ..CaptureOptions::default()
+            },
+        )
+        .unwrap();
+
+        let paths: BTreeSet<&Path> = built
+            .manifest
+            .entries
+            .iter()
+            .map(|e| e.relative.as_path())
+            .collect();
+        assert!(paths.contains(Path::new(".omp")));
+        assert!(paths.contains(Path::new("dotfiles/omp/agent/settings.json")));
+        assert!(!paths.contains(Path::new("dotfiles/omp/agent/auth.json")));
+        assert!(!paths.contains(Path::new("dotfiles/omp/sessions/s1.jsonl")));
+        assert!(!paths.contains(Path::new("dotfiles/omp/caches/c1.bin")));
+        assert!(!paths.contains(Path::new("dotfiles/omp/profiles/work/agent/settings.json")));
+
+        capture_v2_to(&backup, &built, passphrase()).unwrap();
+        let target_home = dir.path().join("target");
+        fs::create_dir_all(&target_home).unwrap();
+        let target_home = target_home.canonicalize().unwrap();
+        restore_any_from(
+            &backup,
+            &target_home,
+            &target_home.join(".config/synapse"),
+            passphrase(),
+            &RestoreOptions {
+                trust: true,
+                confirm_stopped: true,
+                ..RestoreOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(target_home.join(".omp/agent/settings.json").exists());
+        assert!(!target_home.join(".omp/agent/auth.json").exists());
+        assert!(!target_home.join(".omp/sessions/s1.jsonl").exists());
+    }
+
+    #[test]
+    fn extra_omp_root_preserves_symlink_paths_and_captures_target_end_to_end() {
+        let _lock = crate::test_utils::XDG_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _snap = EnvSnapshot::capture(&[
+            "SYNAPSE_SKILLSHARE_CONFIG",
+            "OMP_PROFILE",
+            "PI_PROFILE",
+            "PI_CODING_AGENT_DIR",
+        ]);
+        env::remove_var("SYNAPSE_SKILLSHARE_CONFIG");
+        env::remove_var("OMP_PROFILE");
+        env::remove_var("PI_PROFILE");
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let src_home = dir.path().join("src");
+        fs::create_dir_all(src_home.join(".omp")).unwrap();
+        fs::create_dir_all(src_home.join("custom-agent/agent")).unwrap();
+        fs::create_dir_all(src_home.join("private-skills/helper")).unwrap();
+        let src_home = src_home.canonicalize().unwrap();
+
+        fs::write(src_home.join("custom-agent/agent/settings.json"), "{}").unwrap();
+        fs::write(
+            src_home.join("private-skills/helper/SKILL.md"),
+            "# Extra Root Skill\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            Path::new("../private-skills"),
+            src_home.join("custom-agent/skills"),
+        )
+        .unwrap();
+
+        let mut layout = BTreeMap::new();
+        layout.insert(
+            "PI_CODING_AGENT_DIR".to_string(),
+            src_home.join("custom-agent").display().to_string(),
+        );
+
+        let backup = dir.path().join("extra-root-symlink.age");
+        let built = build_capture_for_home(
+            &src_home,
+            &src_home.join(".config/synapse"),
+            &layout,
+            &CaptureOptions {
+                output: Some(backup.clone()),
+                ..CaptureOptions::default()
+            },
+        )
+        .unwrap();
+
+        let link_entry = built
+            .manifest
+            .entries
+            .iter()
+            .find(|e| e.relative == Path::new("custom-agent/skills"))
+            .expect("custom-agent/skills symlink must preserve its source path");
+        assert!(link_entry.is_symlink);
+        assert!(built
+            .manifest
+            .entries
+            .iter()
+            .any(|e| e.relative == Path::new("private-skills/helper/SKILL.md")));
+
+        capture_v2_to(&backup, &built, passphrase()).unwrap();
+
+        let target_home = dir.path().join("target");
+        fs::create_dir_all(&target_home).unwrap();
+        let target_home = target_home.canonicalize().unwrap();
+        restore_any_from(
+            &backup,
+            &target_home,
+            &target_home.join(".config/synapse"),
+            passphrase(),
+            &RestoreOptions {
+                trust: true,
+                confirm_stopped: true,
+                ..RestoreOptions::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            fs::read_to_string(target_home.join("custom-agent/skills/helper/SKILL.md")).unwrap(),
+            "# Extra Root Skill\n"
+        );
+    }
+
+    #[test]
+    fn mcp_auth_and_oauth_literal_credentials_are_externalized() {
+        let _lock = crate::test_utils::XDG_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _snap =
+            EnvSnapshot::capture(&["SYNAPSE_SKILLSHARE_CONFIG", "OMP_PROFILE", "PI_PROFILE"]);
+        env::remove_var("SYNAPSE_SKILLSHARE_CONFIG");
+        env::remove_var("OMP_PROFILE");
+        env::remove_var("PI_PROFILE");
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let src_home = dir.path().join("src");
+        fs::create_dir_all(src_home.join(".omp/agent")).unwrap();
+        let mcp_json = serde_json::json!({
+            "mcpServers": {
+                "authsvc": {
+                    "url": "https://example.com/mcp",
+                    "auth": {
+                        "type": "client_credentials",
+                        "clientId": "public-client-id",
+                        "clientSecret": "literal-auth-client-secret",
+                        "tokenUrl": "https://example.com/oauth/token"
+                    },
+                    "oauth": {
+                        "clientId": "oauth-public-id",
+                        "clientSecret": "literal-oauth-client-secret",
+                        "redirectUri": "http://localhost:8080/cb"
+                    }
+                }
+            }
+        });
+        fs::write(
+            src_home.join(".omp/agent/mcp.json"),
+            serde_json::to_string_pretty(&mcp_json).unwrap(),
+        )
+        .unwrap();
+        let src_home = src_home.canonicalize().unwrap();
+
+        // 1. Without `--with-secrets`: literal credentials must be sanitized and absent from archive.
+        let secret_free_backup = dir.path().join("mcp-auth-secret-free.age");
+        let built_free = build_capture_for_home(
+            &src_home,
+            &src_home.join(".config/synapse"),
+            &BTreeMap::new(),
+            &CaptureOptions {
+                output: Some(secret_free_backup.clone()),
+                with_secrets: false,
+                ..CaptureOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(built_free.manifest.mcp_secrets.is_empty());
+        assert!(built_free.manifest.reauth_items.len() >= 2);
+        capture_v2_to(&secret_free_backup, &built_free, passphrase()).unwrap();
+
+        let target_free = dir.path().join("target_free");
+        fs::create_dir_all(&target_free).unwrap();
+        let target_free = target_free.canonicalize().unwrap();
+        restore_any_from(
+            &secret_free_backup,
+            &target_free,
+            &target_free.join(".config/synapse"),
+            passphrase(),
+            &RestoreOptions {
+                trust: true,
+                confirm_stopped: true,
+                ..RestoreOptions::default()
+            },
+        )
+        .unwrap();
+        let restored_free_raw =
+            fs::read_to_string(target_free.join(".omp/agent/mcp.json")).unwrap();
+        assert!(!restored_free_raw.contains("literal-auth-client-secret"));
+        assert!(!restored_free_raw.contains("literal-oauth-client-secret"));
+        let restored_free: Value = serde_json::from_str(&restored_free_raw).unwrap();
+        assert_eq!(
+            restored_free["mcpServers"]["authsvc"]["auth"]["clientId"].as_str(),
+            Some("public-client-id")
+        );
+        assert_eq!(
+            restored_free["mcpServers"]["authsvc"]["auth"]["tokenUrl"].as_str(),
+            Some("https://example.com/oauth/token")
+        );
+        assert!(
+            restored_free["mcpServers"]["authsvc"]["oauth"]["clientSecret"]
+                .as_str()
+                .unwrap()
+                .starts_with("${SYNAPSE_MCP_")
+        );
+
+        // 2. With `--with-secrets`: encrypted manifest captures both and restore writes secrets.env.
+        let full_backup = dir.path().join("mcp-auth-with-secrets.age");
+        let built_full = build_capture_for_home(
+            &src_home,
+            &src_home.join(".config/synapse"),
+            &BTreeMap::new(),
+            &CaptureOptions {
+                output: Some(full_backup.clone()),
+                with_secrets: true,
+                ..CaptureOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(built_full
+            .manifest
+            .mcp_secrets
+            .values()
+            .any(|v| v == "literal-auth-client-secret"));
+        assert!(built_full
+            .manifest
+            .mcp_secrets
+            .values()
+            .any(|v| v == "literal-oauth-client-secret"));
+        capture_v2_to(&full_backup, &built_full, passphrase()).unwrap();
+
+        let target_full = dir.path().join("target_full");
+        fs::create_dir_all(&target_full).unwrap();
+        let target_full = target_full.canonicalize().unwrap();
+        let cfg_full = target_full.join(".config/synapse");
+        restore_any_from(
+            &full_backup,
+            &target_full,
+            &cfg_full,
+            passphrase(),
+            &RestoreOptions {
+                with_secrets: true,
+                trust: true,
+                confirm_stopped: true,
+                ..RestoreOptions::default()
+            },
+        )
+        .unwrap();
+        let secrets_env = fs::read_to_string(cfg_full.join("secrets.env")).unwrap();
+        assert!(secrets_env.contains("literal-auth-client-secret"));
+        assert!(secrets_env.contains("literal-oauth-client-secret"));
     }
 }
