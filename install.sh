@@ -92,18 +92,18 @@ fi
 
 api_get() {
   if [ "$DL" = 'curl' ]; then
-    curl -fsSL --proto '=https' "$1"
+    curl -fsSL --proto '=https' --tlsv1.2 "$1"
   else
-    wget -qO- "$1"
+    wget -qO- --https-only --secure-protocol=TLSv1_2 "$1"
   fi
 }
 
 download() { # download <url> <dest>
   if [ "$DL" = 'curl' ]; then
-    # shellcheck disable=SC2086  # PROTO_OPT must word-split into two args
+    # shellcheck disable=SC2086  # PROTO_OPT must word-split into flags
     curl -fsSL $PROTO_OPT "$1" -o "$2"
   else
-    # shellcheck disable=SC2086
+    # shellcheck disable=SC2086  # WGET_OPT must word-split into flags
     if [ -n "${WGET_OPT:-}" ]; then
       wget -q $WGET_OPT -O "$2" "$1"
     else
@@ -145,7 +145,7 @@ else
       "Tried: $API" \
       "The GitHub API may be unreachable, rate-limited, or the repository" \
       "may have no published release yet." \
-      "Pin a known version instead:  SYNAPSE_VERSION=v1.0.0 sh install.sh"
+      "Pin a known version instead:  SYNAPSE_VERSION=v1.2.14 sh install.sh"
   fi
   BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
 fi
@@ -160,7 +160,7 @@ case "$BASE_URL" in
          "SYNAPSE_BASE_URL must use https, or http on localhost for testing." ;;
 esac
 case "$BASE_URL" in
-  https://*)                              PROTO_OPT="--proto =https" ; WGET_OPT="--https-only" ;;
+  https://*)                              PROTO_OPT="--proto =https --tlsv1.2" ; WGET_OPT="--https-only --secure-protocol=TLSv1_2" ;;
   http://127.0.0.1|http://127.0.0.1:*|http://127.0.0.1/*|http://localhost|http://localhost:*|http://localhost/*)
                                           PROTO_OPT="--proto =http" ; WGET_OPT="" ;;
   *) die "Refusing to download over an untrusted URL: $BASE_URL" \
@@ -170,19 +170,28 @@ esac
 # with optional numeric port and optional path, no userinfo already rejected.
 if [ "${BASE_URL#http://}" != "$BASE_URL" ]; then
   _tmp="${BASE_URL#http://}"
-  _host="${_tmp%%/*}"; _host="${_host%%:*}"
+  _authority="${_tmp%%/*}"
+  _host="${_authority%%:*}"
   case "$_host" in
     127.0.0.1|localhost) ;;
     *) die "Refusing to download over an untrusted URL: $BASE_URL" \
            "http:// is only allowed for 127.0.0.1 and localhost" ;;
   esac
-  # Validate port if present
-  _portpart="${_tmp%%/*}"; _portpart="${_portpart#"${_host}"}"
+  # Validate port if present: strip leading ":" and reject empty or non-digits
+  _portpart="${_authority#"${_host}"}"
   if [ -n "$_portpart" ]; then
     case "$_portpart" in
-      :[0-9]*|:[0-9]*/*|"") ;;
-      *) die "Refusing to download over an untrusted URL: $BASE_URL" \
-             "Invalid port in localhost URL" ;;
+      :*)
+        _port="${_portpart#:}"
+        case "$_port" in
+          ""|*[!0-9]*)
+            die "Refusing to download over an untrusted URL: $BASE_URL" \
+                "Invalid port in localhost URL" ;;
+        esac
+        ;;
+      *)
+        die "Refusing to download over an untrusted URL: $BASE_URL" \
+            "Invalid port in localhost URL" ;;
     esac
   fi
 fi
@@ -221,14 +230,33 @@ CK_LINE="$(grep -- "-${TARGET}\.tar\.gz\$" "$TMP/checksums.txt" | head -n1)" || 
   "Synapse supports: $SUPPORTED"
 
 EXPECTED="$(printf '%s\n' "$CK_LINE" | awk '{print $1}')"
-ASSET="$(printf '%s\n' "$CK_LINE" | awk '{sub(/^\*/, "", $2); print $2}')"
+ASSET="$(printf '%s\n' "$CK_LINE" | awk '{sub(/^[^[:space:]]+[[:space:]]+\*?/, ""); print}')"
 
-# ── Validate ASSET is a simple basename, no path traversal
-# Must be exactly synapse-<version>-<target>.tar.gz with no slash, backslash, or ..
+# ── Validate EXPECTED is strictly a 64-character hex SHA-256 digest ─────────
+case "$EXPECTED" in
+  ""|*[!0-9a-fA-F]*)
+    die "SHA-256 mismatch — refusing to install." \
+        "asset    $ASSET" \
+        "expected $EXPECTED" \
+        "Checksum in checksums.txt is not a valid 64-character hex SHA-256 digest." ;;
+esac
+if [ "${#EXPECTED}" -ne 64 ]; then
+  die "SHA-256 mismatch — refusing to install." \
+      "asset    $ASSET" \
+      "expected $EXPECTED" \
+      "Checksum in checksums.txt is not a valid 64-character hex SHA-256 digest."
+fi
+
+# ── Validate ASSET is a simple basename, no path traversal or URL chars ─────
+# Must be exactly synapse-<version>-<target>.tar.gz with no /, \, .., ?, #, or whitespace
 case "$ASSET" in
   */*|*\\*|*..*) die "SHA-256 mismatch — refusing to install." \
          "asset    $ASSET" \
          "Asset name contains path traversal (/, \\, ..)" \
+         "The checksums.txt is malformed or tampered with." ;;
+  *\?*|*\#*|*[[:space:]]*) die "SHA-256 mismatch — refusing to install." \
+         "asset    $ASSET" \
+         "Asset name contains disallowed characters (?, #, or whitespace)" \
          "The checksums.txt is malformed or tampered with." ;;
 esac
 # Also enforce exact pattern: synapse-<version>-<target>.tar.gz

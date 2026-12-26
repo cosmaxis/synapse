@@ -9,13 +9,17 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
   # ── Fast feedback: lint on one platform ────────────────────────────────────
   lint:
-    name: clippy
+    name: lint (clippy & fmt)
+    timeout-minutes: 15
     runs-on:
       group: Default
       labels:
@@ -31,11 +35,14 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: clippy, rustfmt
 
       - uses: Swatinem/rust-cache@v2
         with:
           cache-bin: false
+
+      - name: rustfmt check
+        run: cargo fmt --check
 
       # --all-targets is required: plain `cargo clippy` skips test and bench
       # targets, which lets test-only lint breaks accumulate unnoticed.
@@ -63,6 +70,7 @@ jobs:
   # starved every CI run for ~8h until auto-cancel.
   test:
     name: test ${{ matrix.name }}
+    timeout-minutes: 25
     runs-on: ${{ fromJSON(matrix.runs_on) }}
     strategy:
       fail-fast: false
@@ -118,6 +126,7 @@ jobs:
   # ── Shell integration, per platform and per shell ──────────────────────────
   shell-integration:
     name: shell ${{ matrix.name }}
+    timeout-minutes: 20
     runs-on: ${{ fromJSON(matrix.runs_on) }}
     strategy:
       fail-fast: false
@@ -176,6 +185,7 @@ jobs:
   # aarch64 systems remain, both on nixos-unstable.
   nix-flake:
     name: nix ${{ matrix.nix_system }}
+    timeout-minutes: 30
     runs-on: ${{ fromJSON(matrix.runs_on) }}
     strategy:
       fail-fast: false
@@ -192,28 +202,82 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Reuse a healthy Nix >= 2.24 installation on persistent self-hosted
+      # runners instead of re-running install-nix-action, which fails on macOS
+      # APFS volumes with `chown: /nix: Read-only file system`.
+      - name: check pre-existing Nix
+        id: check-nix
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -r /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh ]; then
+            set +u
+            . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh
+            set -u
+          elif [ -x /nix/var/nix/profiles/default/bin/nix ]; then
+            export PATH="/nix/var/nix/profiles/default/bin:$PATH"
+          fi
+
+          if [ "$(uname -s)" = "Darwin" ] && [ -x /nix/var/nix/profiles/default/bin/nix ]; then
+            if ! nix store ping >/dev/null 2>&1; then
+              sudo launchctl kickstart -k system/org.nixos.nix-daemon 2>/dev/null \
+                || sudo launchctl bootstrap system /Library/LaunchDaemons/org.nixos.nix-daemon.plist 2>/dev/null \
+                || true
+              sleep 2
+            fi
+          elif [ "$(uname -s)" = "Linux" ] && [ -x /nix/var/nix/profiles/default/bin/nix ]; then
+            if ! nix store ping >/dev/null 2>&1; then
+              sudo systemctl start nix-daemon.socket nix-daemon.service 2>/dev/null || true
+              sleep 2
+            fi
+          fi
+
+          if command -v nix >/dev/null 2>&1 \
+             && ./ci/check-nix-version.sh \
+             && nix store ping >/dev/null 2>&1; then
+            if ! nix eval --expr '1' >/dev/null 2>&1 || ! nix flake --help >/dev/null 2>&1; then
+              if ! grep -qE '^[[:space:]]*experimental-features[[:space:]]*=' /etc/nix/nix.conf 2>/dev/null; then
+                echo "experimental-features = nix-command flakes" | sudo tee -a /etc/nix/nix.conf >/dev/null
+              fi
+            fi
+            if nix eval --expr '1' >/dev/null 2>&1 && nix flake --help >/dev/null 2>&1; then
+              echo "Reusing pre-existing Nix: $(nix --version)"
+              [ -d /nix/var/nix/profiles/default/bin ] && echo "/nix/var/nix/profiles/default/bin" >> "$GITHUB_PATH"
+              [ -d "$HOME/.nix-profile/bin" ] && echo "$HOME/.nix-profile/bin" >> "$GITHUB_PATH"
+              [ -n "${NIX_SSL_CERT_FILE:-}" ] && echo "NIX_SSL_CERT_FILE=$NIX_SSL_CERT_FILE" >> "$GITHUB_ENV"
+              [ -n "${NIX_PROFILES:-}" ] && echo "NIX_PROFILES=$NIX_PROFILES" >> "$GITHUB_ENV"
+              echo "nix_ready=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
+          echo "Pre-existing Nix not ready; will install via install-nix-action"
+          echo "nix_ready=false" >> "$GITHUB_OUTPUT"
+
       # Self-hosted runners accumulate state across runs; a leftover
       # .backup-before-nix file or a stale /etc/fstab entry makes the nix
       # installer abort before it can do anything useful.
       - name: clear stale nix installer state
+        if: steps.check-nix.outputs.nix_ready != 'true'
         run: |
           sudo find /etc/ -name '*.backup-before-nix' -delete 2>/dev/null || true
 
       # If nix is already installed and its daemon is running, the installer
       # fails with "Text file busy" trying to overwrite the binary. Stop it first.
       - name: stop running nix daemon
+        if: steps.check-nix.outputs.nix_ready != 'true'
         run: |
           sudo launchctl bootout system /Library/LaunchDaemons/org.nixos.nix-daemon.plist 2>/dev/null || true
           sudo systemctl stop nix-daemon.socket nix-daemon.service 2>/dev/null || true
           sudo pkill -f 'nix-daemon' 2>/dev/null || true
 
       - uses: cachix/install-nix-action@v27
+        if: steps.check-nix.outputs.nix_ready != 'true'
         with:
           # Synapse requires 2.24+; pin a known-good release rather than latest.
           install_url: https://releases.nixos.org/nix/nix-2.24.10/install
           extra_nix_config: |
             experimental-features = nix-command flakes
-            accept-flake-config = true
 
       # The shell parser duplicates src/nix.rs because this leg runs before the
       # binary is built. The self-test pins both to the same version shapes so
@@ -271,6 +335,7 @@ jobs:
   # ── Install / update / rollback / uninstall lifecycle ──────────────────────
   lifecycle:
     name: lifecycle ${{ matrix.nix_system }}
+    timeout-minutes: 30
     runs-on: ${{ fromJSON(matrix.runs_on) }}
     needs: nix-flake
     strategy:
@@ -296,38 +361,92 @@ jobs:
           cache-bin: false
           key: lifecycle-${{ matrix.nix_system }}
 
+      # Reuse a healthy Nix >= 2.24 installation on persistent self-hosted
+      # runners instead of re-running install-nix-action, which fails on macOS
+      # APFS volumes with `chown: /nix: Read-only file system`.
+      - name: check pre-existing Nix
+        id: check-nix
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -r /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh ]; then
+            set +u
+            . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh
+            set -u
+          elif [ -x /nix/var/nix/profiles/default/bin/nix ]; then
+            export PATH="/nix/var/nix/profiles/default/bin:$PATH"
+          fi
+
+          if [ "$(uname -s)" = "Darwin" ] && [ -x /nix/var/nix/profiles/default/bin/nix ]; then
+            if ! nix store ping >/dev/null 2>&1; then
+              sudo launchctl kickstart -k system/org.nixos.nix-daemon 2>/dev/null \
+                || sudo launchctl bootstrap system /Library/LaunchDaemons/org.nixos.nix-daemon.plist 2>/dev/null \
+                || true
+              sleep 2
+            fi
+          elif [ "$(uname -s)" = "Linux" ] && [ -x /nix/var/nix/profiles/default/bin/nix ]; then
+            if ! nix store ping >/dev/null 2>&1; then
+              sudo systemctl start nix-daemon.socket nix-daemon.service 2>/dev/null || true
+              sleep 2
+            fi
+          fi
+
+          if command -v nix >/dev/null 2>&1 \
+             && ./ci/check-nix-version.sh \
+             && nix store ping >/dev/null 2>&1; then
+            if ! nix eval --expr '1' >/dev/null 2>&1 || ! nix flake --help >/dev/null 2>&1; then
+              if ! grep -qE '^[[:space:]]*experimental-features[[:space:]]*=' /etc/nix/nix.conf 2>/dev/null; then
+                echo "experimental-features = nix-command flakes" | sudo tee -a /etc/nix/nix.conf >/dev/null
+              fi
+            fi
+            if nix eval --expr '1' >/dev/null 2>&1 && nix flake --help >/dev/null 2>&1; then
+              echo "Reusing pre-existing Nix: $(nix --version)"
+              [ -d /nix/var/nix/profiles/default/bin ] && echo "/nix/var/nix/profiles/default/bin" >> "$GITHUB_PATH"
+              [ -d "$HOME/.nix-profile/bin" ] && echo "$HOME/.nix-profile/bin" >> "$GITHUB_PATH"
+              [ -n "${NIX_SSL_CERT_FILE:-}" ] && echo "NIX_SSL_CERT_FILE=$NIX_SSL_CERT_FILE" >> "$GITHUB_ENV"
+              [ -n "${NIX_PROFILES:-}" ] && echo "NIX_PROFILES=$NIX_PROFILES" >> "$GITHUB_ENV"
+              echo "nix_ready=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
+          echo "Pre-existing Nix not ready; will install via install-nix-action"
+          echo "nix_ready=false" >> "$GITHUB_OUTPUT"
+
       # Same as nix-flake: on a self-hosted runner that job has just installed
       # Nix, and its /etc/*.backup-before-nix files make this install abort.
       # The trailing slash matters: /etc is a symlink on macOS and BSD find
       # does not descend into a symlinked start path.
       - name: clear stale nix installer state
+        if: steps.check-nix.outputs.nix_ready != 'true'
         run: |
           sudo find /etc/ -name '*.backup-before-nix' -delete 2>/dev/null || true
 
       # If nix is already installed and its daemon is running, the installer
       # fails with "Text file busy" trying to overwrite the binary. Stop it first.
       - name: stop running nix daemon
+        if: steps.check-nix.outputs.nix_ready != 'true'
         run: |
           sudo launchctl bootout system /Library/LaunchDaemons/org.nixos.nix-daemon.plist 2>/dev/null || true
           sudo systemctl stop nix-daemon.socket nix-daemon.service 2>/dev/null || true
           sudo pkill -f 'nix-daemon' 2>/dev/null || true
 
       - uses: cachix/install-nix-action@v27
+        if: steps.check-nix.outputs.nix_ready != 'true'
         with:
           install_url: https://releases.nixos.org/nix/nix-2.24.10/install
           extra_nix_config: |
             experimental-features = nix-command flakes
-            accept-flake-config = true
 
       - name: build synapse
         run: cargo build --release --locked
 
       # Manual QA item 4: Nix already present before Synapse runs.
       #
-      # install-nix-action above installed Nix in an earlier step, so by the time
-      # synapse executes here Nix genuinely pre-dates it. This covers the branch
-      # where `nix::detect()` returns Supported and the installer must NOT try to
-      # install Nix — otherwise no job ever exercises it.
+      # Nix is already present on the runner (or installed above) before
+      # synapse executes here. This covers the branch where `nix::detect()`
+      # returns Supported and the installer must NOT try to install Nix —
+      # otherwise no job ever exercises it.
       - name: synapse against pre-existing Nix
         shell: bash
         env:
@@ -393,7 +512,8 @@ jobs:
 
   # ── Coverage gate ─────────────────────────────────────────────────────────
   coverage:
-    name: coverage (>80%)
+    name: coverage (>=75%)
+    timeout-minutes: 25
     runs-on:
       group: Default
       labels:
@@ -424,7 +544,7 @@ jobs:
         run: |
           cargo llvm-cov --all-targets --locked \
             --ignore-filename-regex '(tui\.rs|main\.rs|build\.rs)' \
-            --fail-under-lines 65 \
+            --fail-under-lines 75 \
             --summary-only
 
   # ── Installer script ──────────────────────────────────────────────────────
@@ -435,6 +555,7 @@ jobs:
   # env setup is needed here.
   installer:
     name: installer script
+    timeout-minutes: 15
     runs-on:
       group: Default
       labels:
@@ -445,18 +566,25 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: install shellcheck and node 20
+      - name: ensure shellcheck and node are installed
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq shellcheck curl ca-certificates gnupg
-          curl -fsSL https://deb.nodesource.com/setup_20.x | sudo -E bash -
-          sudo apt-get install -y -qq nodejs
+          set -euo pipefail
+          pkgs=""
+          command -v shellcheck >/dev/null 2>&1 || pkgs="$pkgs shellcheck"
+          command -v node >/dev/null 2>&1 || pkgs="$pkgs nodejs"
+          if [ -n "$pkgs" ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends $pkgs
+          fi
 
       - name: posix syntax
         run: sh -n install.sh
 
       - name: shellcheck
-        run: shellcheck -s sh install.sh
+        run: |
+          set -euo pipefail
+          shellcheck -s sh install.sh
+          shellcheck -S warning ci/*.sh
 
       - name: end-to-end install against a fake release
         run: bash ci/install-check.sh
@@ -467,6 +595,7 @@ jobs:
   # ── Single required status check for branch protection ─────────────────────
   ci-passed:
     name: CI passed
+    timeout-minutes: 5
     if: always()
     needs: [lint, test, shell-integration, nix-flake, lifecycle, coverage, installer]
     runs-on:

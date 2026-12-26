@@ -1,5 +1,6 @@
 mod commands;
 mod nix;
+mod omp;
 mod platform;
 mod secrets;
 mod shell;
@@ -24,7 +25,7 @@ pub struct Cli {
 enum Commands {
     /// Show platform, Nix version, installed packages, and update status
     Status,
-    /// Diagnose issues (missing PATH, broken symlinks, stale locks)
+    /// Diagnose issues (missing PATH, Nix, or broken profile symlinks)
     Doctor,
     /// List all managed packages with versions and install timestamps
     List,
@@ -85,6 +86,12 @@ enum StackCommands {
         /// Read the passphrase from a pipe or file
         #[arg(long, requires = "with_secrets")]
         passphrase_stdin: bool,
+        /// Preview what would be captured without writing files or prompting for secrets
+        #[arg(long, visible_alias = "dry-run")]
+        preview: bool,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
     },
     /// Restore a captured stack
     Restore {
@@ -109,6 +116,12 @@ enum StackCommands {
         /// Read the passphrase from a pipe or file after remote bootstrap
         #[arg(long, requires = "with_secrets", conflicts_with = "remote")]
         passphrase_stdin: bool,
+        /// Preview what would be restored without modifying files or running plugins
+        #[arg(long, visible_alias = "dry-run")]
+        preview: bool,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
     },
     /// Inspect a captured stack and missing environment variables
     Status {
@@ -120,14 +133,44 @@ enum StackCommands {
 
 #[derive(Subcommand)]
 enum BackupCommands {
-    /// Back up OMP state, Skillshare, and recovery credentials
+    /// Back up selected OMP setup (defaults to essentials) into an encrypted archive
     Capture {
-        /// Destination outside the files being backed up
-        #[arg(long, value_name = "FILE")]
-        output: PathBuf,
+        /// Destination outside the files being backed up (optional with --preview)
+        #[arg(long, value_name = "FILE", required_unless_present = "preview")]
+        output: Option<PathBuf>,
+        /// Backup preset (essentials or full)
+        #[arg(long, value_enum, default_value_t = commands::backup::BackupPreset::Essentials)]
+        preset: commands::backup::BackupPreset,
+        /// Add an optional or specific category to the selected preset (repeatable or comma-separated)
+        #[arg(long, value_enum, value_name = "CATEGORY", value_delimiter = ',')]
+        include_category: Vec<commands::backup::BackupCategory>,
+        /// Exclude a category from the selected preset (repeatable or comma-separated)
+        #[arg(long, value_enum, value_name = "CATEGORY", value_delimiter = ',')]
+        exclude_category: Vec<commands::backup::BackupCategory>,
+        /// Replace preset selection with an explicit list of categories
+        #[arg(long, value_enum, value_name = "CATEGORY", value_delimiter = ',')]
+        categories: Option<Vec<commands::backup::BackupCategory>>,
+        /// Capture only the named OMP profile(s) (repeatable or comma-separated)
+        #[arg(long, value_name = "NAME", value_delimiter = ',')]
+        profile: Vec<String>,
+        /// Explicitly include encrypted MCP credentials in the backup archive
+        #[arg(long, conflicts_with = "without_secrets")]
+        with_secrets: bool,
+        /// Explicitly omit encrypted MCP credentials (even with --preset full)
+        #[arg(long, conflicts_with = "with_secrets")]
+        without_secrets: bool,
         /// Additional file or directory under HOME; may be repeated
         #[arg(long, value_name = "PATH")]
         include: Vec<PathBuf>,
+        /// Preview categories, estimated sizes, exclusions, and warnings without writing
+        #[arg(long, visible_alias = "dry-run")]
+        preview: bool,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+        /// Interactively choose categories before capturing on a TTY
+        #[arg(short = 'i', long, conflicts_with = "preview")]
+        interactive: bool,
         /// Confirm OMP and other applications using its state are stopped
         #[arg(long)]
         confirm_stopped: bool,
@@ -146,12 +189,42 @@ enum BackupCommands {
         /// Allow decryption to use about 4 GiB of memory
         #[arg(long)]
         allow_high_memory: bool,
+        /// Emit machine-readable JSON verification summary
+        #[arg(long)]
+        json: bool,
     },
-    /// Restore an encrypted backup to its original home directory
+    /// Restore an encrypted backup (supports clean-machine cross-home restore for v2 archives)
     Restore {
         /// Encrypted backup file
         #[arg(long, value_name = "FILE")]
         input: PathBuf,
+        /// Restore only categories belonging to a preset (essentials or full)
+        #[arg(long, value_enum, value_name = "PRESET")]
+        preset: Option<commands::backup::BackupPreset>,
+        /// Include an available category during selective restore
+        #[arg(long, value_enum, value_name = "CATEGORY", value_delimiter = ',')]
+        include_category: Vec<commands::backup::BackupCategory>,
+        /// Exclude an available category during selective restore
+        #[arg(long, value_enum, value_name = "CATEGORY", value_delimiter = ',')]
+        exclude_category: Vec<commands::backup::BackupCategory>,
+        /// Restore only the specified available categories
+        #[arg(long, value_enum, value_name = "CATEGORY", value_delimiter = ',')]
+        categories: Option<Vec<commands::backup::BackupCategory>>,
+        /// Restore only the named OMP profile(s)
+        #[arg(long, value_name = "NAME", value_delimiter = ',')]
+        profile: Vec<String>,
+        /// Restore encrypted MCP credentials into local secrets.env / secrets.fish
+        #[arg(long)]
+        with_secrets: bool,
+        /// Preview available categories, collisions, dependencies, and reauth items without writing
+        #[arg(long, visible_alias = "dry-run")]
+        preview: bool,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+        /// Interactively choose categories before restoring on a TTY
+        #[arg(short = 'i', long, conflicts_with = "preview")]
+        interactive: bool,
         /// Confirm that the backup and its executable configuration are trusted
         #[arg(long)]
         trust: bool,
@@ -210,31 +283,87 @@ fn main() {
         Some(Commands::Backup(sub)) => match sub {
             BackupCommands::Capture {
                 output,
+                preset,
+                include_category,
+                exclude_category,
+                categories,
+                profile,
+                with_secrets,
+                without_secrets,
                 include,
+                preview,
+                json,
+                interactive,
                 confirm_stopped,
                 passphrase_stdin,
-            } => commands::backup::capture(&output, &include, confirm_stopped, passphrase_stdin),
+            } => commands::backup::capture_with_options(
+                output.as_deref(),
+                &commands::backup::CaptureOptions {
+                    output: output.clone(),
+                    preset,
+                    include_categories: include_category,
+                    exclude_categories: exclude_category,
+                    only_categories: categories,
+                    profiles: profile,
+                    with_secrets,
+                    without_secrets,
+                    include_paths: include,
+                    preview,
+                    json,
+                    interactive,
+                    confirm_stopped,
+                    passphrase_stdin,
+                },
+            ),
             BackupCommands::Verify {
                 input,
                 passphrase_stdin,
                 allow_high_memory,
-            } => commands::backup::verify(&input, passphrase_stdin, allow_high_memory),
+                json,
+            } => commands::backup::verify_with_options(
+                &input,
+                &commands::backup::VerifyOptions {
+                    passphrase_stdin,
+                    allow_high_memory,
+                    json,
+                },
+            ),
             BackupCommands::Restore {
                 input,
+                preset,
+                include_category,
+                exclude_category,
+                categories,
+                profile,
+                with_secrets,
+                preview,
+                json,
+                interactive,
                 trust,
                 force,
                 confirm_stopped,
                 restore_keychain,
                 passphrase_stdin,
                 allow_high_memory,
-            } => commands::backup::restore(
+            } => commands::backup::restore_with_options(
                 &input,
-                trust,
-                force,
-                confirm_stopped,
-                restore_keychain,
-                passphrase_stdin,
-                allow_high_memory,
+                &commands::backup::RestoreOptions {
+                    preset,
+                    include_categories: include_category,
+                    exclude_categories: exclude_category,
+                    only_categories: categories,
+                    profiles: profile,
+                    with_secrets,
+                    preview,
+                    json,
+                    interactive,
+                    trust,
+                    force,
+                    confirm_stopped,
+                    restore_keychain,
+                    passphrase_stdin,
+                    allow_high_memory,
+                },
             ),
         },
         Some(Commands::Stack(sub)) => match sub {
@@ -242,13 +371,15 @@ fn main() {
                 output,
                 with_secrets,
                 passphrase_stdin,
-            } => {
-                if with_secrets {
-                    commands::stack::capture_with_secrets(output.as_deref(), passphrase_stdin)
-                } else {
-                    commands::stack::capture(output.as_deref())
-                }
-            }
+                preview,
+                json,
+            } => commands::stack::capture_with_options(&commands::stack::StackCaptureOptions {
+                output: output.as_deref(),
+                with_secrets,
+                passphrase_stdin,
+                preview,
+                json,
+            }),
             StackCommands::Restore {
                 input,
                 remote,
@@ -257,26 +388,19 @@ fn main() {
                 force,
                 with_secrets,
                 passphrase_stdin,
-            } => {
-                if with_secrets {
-                    commands::stack::restore_with_secrets(
-                        input.as_deref(),
-                        remote.as_deref(),
-                        &git_root,
-                        trust,
-                        force,
-                        passphrase_stdin,
-                    )
-                } else {
-                    commands::stack::restore(
-                        input.as_deref(),
-                        remote.as_deref(),
-                        &git_root,
-                        trust,
-                        force,
-                    )
-                }
-            }
+                preview,
+                json,
+            } => commands::stack::restore_with_options(&commands::stack::StackRestoreOptions {
+                input: input.as_deref(),
+                remote: remote.as_deref(),
+                git_root: &git_root,
+                trust,
+                force,
+                with_secrets,
+                passphrase_stdin,
+                preview,
+                json,
+            }),
             StackCommands::Status { input } => commands::stack::status(input.as_deref()),
         },
         Some(Commands::AutoUpdate(sub)) => match sub {
@@ -296,6 +420,7 @@ fn main() {
 #[cfg(test)]
 mod cli_tests {
     use super::Cli;
+    use crate::commands::backup::{BackupCategory, BackupPreset};
     use clap::{error::ErrorKind, Parser};
 
     #[test]
@@ -323,5 +448,102 @@ mod cli_tests {
             "--passphrase-stdin",
         ])
         .is_ok());
+    }
+
+    #[test]
+    fn backup_capture_defaults_to_essentials_and_allows_preview_without_output() {
+        let cli = Cli::try_parse_from(["synapse", "backup", "capture", "--preview", "--json"])
+            .expect("preview should not require --output");
+        match cli.command {
+            Some(super::Commands::Backup(super::BackupCommands::Capture {
+                output,
+                preset,
+                preview,
+                json,
+                ..
+            })) => {
+                assert!(output.is_none());
+                assert_eq!(preset, BackupPreset::Essentials);
+                assert!(preview);
+                assert!(json);
+            }
+            _ => panic!("expected backup capture command"),
+        }
+
+        let err = Cli::try_parse_from(["synapse", "backup", "capture"])
+            .err()
+            .unwrap();
+        assert_eq!(err.kind(), ErrorKind::MissingRequiredArgument);
+    }
+
+    #[test]
+    fn backup_capture_and_restore_parse_categories_and_profiles() {
+        let cli = Cli::try_parse_from([
+            "synapse",
+            "backup",
+            "capture",
+            "--output",
+            "/tmp/b.age",
+            "--preset",
+            "essentials",
+            "--include-category",
+            "conversations,memories",
+            "--exclude-category",
+            "tool-config",
+            "--profile",
+            "default,work",
+            "--with-secrets",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(super::Commands::Backup(super::BackupCommands::Capture {
+                preset,
+                include_category,
+                exclude_category,
+                profile,
+                with_secrets,
+                ..
+            })) => {
+                assert_eq!(preset, BackupPreset::Essentials);
+                assert_eq!(
+                    include_category,
+                    vec![BackupCategory::Conversations, BackupCategory::Memories]
+                );
+                assert_eq!(exclude_category, vec![BackupCategory::ToolConfig]);
+                assert_eq!(profile, vec!["default".to_string(), "work".to_string()]);
+                assert!(with_secrets);
+            }
+            _ => panic!("expected backup capture command"),
+        }
+
+        let conflict = Cli::try_parse_from([
+            "synapse",
+            "backup",
+            "capture",
+            "--output",
+            "/tmp/b.age",
+            "--with-secrets",
+            "--without-secrets",
+        ])
+        .err()
+        .unwrap();
+        assert_eq!(conflict.kind(), ErrorKind::ArgumentConflict);
+
+        assert!(Cli::try_parse_from([
+            "synapse",
+            "backup",
+            "restore",
+            "--input",
+            "/tmp/b.age",
+            "--categories",
+            "omp-profiles,mcp",
+            "--dry-run",
+            "--json",
+        ])
+        .is_ok());
+
+        assert!(
+            Cli::try_parse_from(["synapse", "stack", "capture", "--dry-run", "--json",]).is_ok()
+        );
     }
 }

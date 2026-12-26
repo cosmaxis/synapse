@@ -2,7 +2,6 @@
   lib,
   stdenvNoCC,
   fetchurl,
-  installShellFiles,
 }:
 let
   version = "0.20.29";
@@ -44,8 +43,6 @@ stdenvNoCC.mkDerivation {
   };
 
   sourceRoot = ".";
-
-  nativeBuildInputs = [ installShellFiles ];
 
   # Upstream ships a stripped static Go binary; nothing to compile or patchelf.
   dontBuild = true;

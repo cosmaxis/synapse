@@ -74,7 +74,11 @@ fn update_reports_contention_not_io_error() {
     let combined = format!("{}{}", String::from_utf8_lossy(&out.stdout), stderr);
 
     assert!(
-        combined.contains("lock held by PID") || combined.contains(&std::process::id().to_string()),
+        !out.status.success(),
+        "synapse update --all must fail when the lock is held, got success: {combined}"
+    );
+    assert!(
+        combined.contains("lock held by PID") && combined.contains(&std::process::id().to_string()),
         "expected a contention message naming the holder, got: {combined}"
     );
     assert!(
@@ -137,13 +141,20 @@ fn stale_lock_does_not_block() {
     fs::remove_dir_all(&cfg_home).ok();
 }
 
-/// `synapse list` and `synapse status` must work with no config at all
-/// (offline, first-run) and must not create a lock.
+/// Read-only commands must work with no config at all (offline, first-run)
+/// and must not create a lock.
 #[test]
 fn read_only_commands_need_no_lock() {
     let cfg_home = scratch_config();
+    let lock_path = cfg_home.join("synapse/.lock");
 
-    for args in [vec!["list"], vec!["status"]] {
+    for args in [
+        vec!["list"],
+        vec!["status"],
+        vec!["log"],
+        vec!["version"],
+        vec!["auto-update", "status"],
+    ] {
         let out = Command::new(synapse_bin())
             .args(&args)
             .env("XDG_CONFIG_HOME", &cfg_home)
@@ -155,11 +166,30 @@ fn read_only_commands_need_no_lock() {
             "synapse {args:?} failed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
+        assert!(
+            !lock_path.exists(),
+            "read-only command `synapse {args:?}` created a lock file"
+        );
     }
 
+    // `doctor` may exit non-zero when checks report issues (e.g. Nix absent),
+    // so check that it ran cleanly with output and still created no lock.
+    let doctor = Command::new(synapse_bin())
+        .arg("doctor")
+        .env("XDG_CONFIG_HOME", &cfg_home)
+        .output()
+        .expect("run synapse doctor");
     assert!(
-        !cfg_home.join("synapse/.lock").exists(),
-        "read-only command created a lock file"
+        doctor.status.code().is_some(),
+        "synapse doctor terminated abnormally"
+    );
+    assert!(
+        !doctor.stdout.is_empty() || !doctor.stderr.is_empty(),
+        "synapse doctor produced no output"
+    );
+    assert!(
+        !lock_path.exists(),
+        "read-only command `synapse doctor` created a lock file"
     );
 
     fs::remove_dir_all(&cfg_home).ok();
