@@ -3779,6 +3779,28 @@ fn strip_home_prefix(path: &Path, home: &Path) -> Option<PathBuf> {
     None
 }
 
+fn relative_link_path(link_rel: &Path, target_rel: &Path) -> PathBuf {
+    let from_dir = link_rel.parent().unwrap_or(Path::new(""));
+    let from_parts: Vec<_> = from_dir.components().collect();
+    let to_parts: Vec<_> = target_rel.components().collect();
+    let common = from_parts
+        .iter()
+        .zip(to_parts.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let mut out = PathBuf::new();
+    for _ in common..from_parts.len() {
+        out.push("..");
+    }
+    for part in &to_parts[common..] {
+        out.push(part.as_os_str());
+    }
+    if out.as_os_str().is_empty() {
+        out.push(".");
+    }
+    out
+}
+
 fn resolve_link_join_posix(base: Option<&Path>, target: &Path) -> io::Result<PathBuf> {
     let raw = if target.is_absolute() {
         target.to_path_buf()
@@ -4097,6 +4119,9 @@ fn capture_v2_to(output: &Path, built: &BuiltCapture, passphrase: SecretString) 
             let src_path = built.manifest.home.join(&file.relative);
             if file.is_symlink {
                 let raw_target = fs::read_link(&src_path)?;
+                let has_parent_dir = raw_target
+                    .components()
+                    .any(|c| matches!(c, Component::ParentDir));
                 let target = if raw_target.is_absolute() {
                     match resolve_link_join_posix(None, &raw_target) {
                         Ok(resolved) => {
@@ -4114,6 +4139,13 @@ fn capture_v2_to(output: &Path, built: &BuiltCapture, passphrase: SecretString) 
                             }
                             raw_target
                         }
+                    }
+                } else if has_parent_dir {
+                    let resolved = resolve_link_join_posix(src_path.parent(), &raw_target)?;
+                    if let Some(rel_target) = strip_home_prefix(&resolved, &built.manifest.home) {
+                        relative_link_path(&file.relative, &rel_target)
+                    } else {
+                        resolved
                     }
                 } else {
                     raw_target
@@ -11439,6 +11471,98 @@ mod tests {
         )
         .unwrap();
         let err = capture_v2_to(&dir.path().join("bad.age"), &built_bad, passphrase()).unwrap_err();
+        assert!(
+            err.to_string().contains("missing path component"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_symlink_target_with_parent_dir_across_symlink_preserves_posix_semantics() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_home = dir.path().join("src_home");
+        fs::create_dir_all(src_home.join(".omp")).unwrap();
+        fs::create_dir_all(src_home.join("skills")).unwrap();
+        fs::create_dir_all(src_home.join("projects/nested")).unwrap();
+        fs::create_dir_all(src_home.join("projects/skills")).unwrap();
+        fs::write(src_home.join("skills/wrong.md"), "# wrong\n").unwrap();
+        fs::write(src_home.join("projects/skills/right.md"), "# right\n").unwrap();
+        let src_home = src_home.canonicalize().unwrap();
+
+        std::os::unix::fs::symlink(Path::new("projects/nested"), src_home.join("alias")).unwrap();
+        std::os::unix::fs::symlink(
+            Path::new("../alias/../skills"),
+            src_home.join(".omp/skills"),
+        )
+        .unwrap();
+
+        let backup_path = dir.path().join("rel-posix-link.age");
+        let built = build_capture_for_home(
+            &src_home,
+            &src_home.join(".config/synapse"),
+            &BTreeMap::new(),
+            &CaptureOptions {
+                output: Some(backup_path.clone()),
+                ..CaptureOptions::default()
+            },
+        )
+        .unwrap();
+        let captured: BTreeSet<&Path> = built
+            .manifest
+            .entries
+            .iter()
+            .map(|e| e.relative.as_path())
+            .collect();
+        assert!(captured.contains(Path::new("projects/skills/right.md")));
+        assert!(!captured.contains(Path::new("skills/wrong.md")));
+        assert!(!captured.contains(Path::new("alias")));
+        capture_v2_to(&backup_path, &built, passphrase()).unwrap();
+
+        let target = dir.path().join("target");
+        fs::create_dir_all(&target).unwrap();
+        let target = target.canonicalize().unwrap();
+        restore_any_from(
+            &backup_path,
+            &target,
+            &target.join(".config/synapse"),
+            passphrase(),
+            &RestoreOptions {
+                trust: true,
+                confirm_stopped: true,
+                ..RestoreOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_link(target.join(".omp/skills")).unwrap(),
+            Path::new("../projects/skills")
+        );
+        assert!(!target.join("alias").exists());
+        assert!(target.join(".omp/skills/right.md").exists());
+        assert!(!target.join(".omp/skills/wrong.md").exists());
+
+        // Broken relative `..` traversal must also be rejected rather than lexically rewritten.
+        let bad_home = dir.path().join("bad_home");
+        fs::create_dir_all(bad_home.join(".omp")).unwrap();
+        let bad_home = bad_home.canonicalize().unwrap();
+        std::os::unix::fs::symlink(
+            Path::new("../missing/../skills"),
+            bad_home.join(".omp/skills"),
+        )
+        .unwrap();
+        let built_bad = build_capture_for_home(
+            &bad_home,
+            &bad_home.join(".config/synapse"),
+            &BTreeMap::new(),
+            &CaptureOptions {
+                output: Some(dir.path().join("bad-rel.age")),
+                ..CaptureOptions::default()
+            },
+        )
+        .unwrap();
+        let err =
+            capture_v2_to(&dir.path().join("bad-rel.age"), &built_bad, passphrase()).unwrap_err();
         assert!(
             err.to_string().contains("missing path component"),
             "unexpected error: {err}"
