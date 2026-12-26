@@ -434,6 +434,8 @@ struct ManifestV2 {
     custom_includes: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     layout_link_targets: BTreeMap<PathBuf, PathBuf>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    mcp_secret_sources: BTreeMap<String, BTreeSet<PathBuf>>,
 }
 
 enum ParsedManifest {
@@ -1252,6 +1254,7 @@ fn build_capture_for_home(
     let mut reauth_set: BTreeSet<ReauthItem> = BTreeSet::new();
     let mut external_deps_set: BTreeSet<ExternalDepSummary> = BTreeSet::new();
     let mut mcp_secrets: BTreeMap<String, String> = BTreeMap::new();
+    let mut mcp_secret_sources: BTreeMap<String, BTreeSet<PathBuf>> = BTreeMap::new();
     let mut secret_names_selected: BTreeSet<String> = BTreeSet::new();
     let mut sensitive_warnings: Vec<String> = Vec::new();
     let mut includes_keychain = false;
@@ -1304,6 +1307,7 @@ fn build_capture_for_home(
             &selected_categories,
             with_secrets,
             &mut mcp_secrets,
+            &mut mcp_secret_sources,
             &mut secret_names_selected,
             &mut mcp_overrides,
             &mut reauth_set,
@@ -1331,6 +1335,7 @@ fn build_capture_for_home(
                         selected_categories.contains(&BackupCategory::Mcp),
                         with_secrets,
                         &mut mcp_secrets,
+                        &mut mcp_secret_sources,
                         &mut secret_names_selected,
                         &mut mcp_overrides,
                         &mut reauth_set,
@@ -2004,6 +2009,10 @@ fn build_capture_for_home(
     let included_entry_paths: BTreeSet<PathBuf> =
         entries.iter().map(|e| e.relative.clone()).collect();
     layout_link_targets.retain(|link, _| included_entry_paths.contains(link));
+    mcp_secret_sources
+        .values_mut()
+        .for_each(|srcs| srcs.retain(|p| included_entry_paths.contains(p)));
+    mcp_secret_sources.retain(|_, srcs| !srcs.is_empty());
 
     let manifest = ManifestV2 {
         version: 2,
@@ -2027,6 +2036,7 @@ fn build_capture_for_home(
         includes_keychain,
         custom_includes,
         layout_link_targets,
+        mcp_secret_sources,
     };
 
     validate_manifest_v2(&manifest)?;
@@ -2059,6 +2069,7 @@ fn inspect_profile(
     selected_categories: &BTreeSet<BackupCategory>,
     with_secrets: bool,
     mcp_secrets: &mut BTreeMap<String, String>,
+    mcp_secret_sources: &mut BTreeMap<String, BTreeSet<PathBuf>>,
     secret_names_selected: &mut BTreeSet<String>,
     mcp_overrides: &mut BTreeMap<PathBuf, Vec<u8>>,
     reauth_set: &mut BTreeSet<ReauthItem>,
@@ -2093,6 +2104,7 @@ fn inspect_profile(
                 selected_categories.contains(&BackupCategory::Mcp),
                 with_secrets,
                 mcp_secrets,
+                mcp_secret_sources,
                 secret_names_selected,
                 mcp_overrides,
                 reauth_set,
@@ -2157,6 +2169,7 @@ fn inspect_single_mcp_file(
     mcp_selected: bool,
     with_secrets: bool,
     mcp_secrets: &mut BTreeMap<String, String>,
+    mcp_secret_sources: &mut BTreeMap<String, BTreeSet<PathBuf>>,
     secret_names_selected: &mut BTreeSet<String>,
     mcp_overrides: &mut BTreeMap<PathBuf, Vec<u8>>,
     reauth_set: &mut BTreeSet<ReauthItem>,
@@ -2199,15 +2212,15 @@ fn inspect_single_mcp_file(
     collect_mcp_env_refs(&doc, &mut referenced_vars);
     collect_bare_mcp_env_refs(&doc, &mut referenced_vars);
 
+    let resolved_rel = relative_to_home(home, mcp_path).ok().filter(|p| p != rel);
+
     let mut literal_secrets: BTreeMap<String, String> = BTreeMap::new();
     let sanitized = externalize_literal_mcp_secrets(profile_name, &mut doc, &mut literal_secrets);
     if sanitized && mcp_selected {
         let encoded = serde_json::to_vec_pretty(&doc).map_err(invalid)?;
         mcp_overrides.insert(rel.to_path_buf(), encoded.clone());
-        if let Ok(resolved_rel) = relative_to_home(home, mcp_path) {
-            if resolved_rel != rel {
-                mcp_overrides.insert(resolved_rel, encoded);
-            }
+        if let Some(resolved_rel) = &resolved_rel {
+            mcp_overrides.insert(resolved_rel.clone(), encoded);
         }
     }
 
@@ -2239,6 +2252,11 @@ fn inspect_single_mcp_file(
                         }
                     } else {
                         mcp_secrets.insert(var.clone(), value);
+                    }
+                    let sources = mcp_secret_sources.entry(var.clone()).or_default();
+                    sources.insert(rel.to_path_buf());
+                    if let Some(resolved_rel) = &resolved_rel {
+                        sources.insert(resolved_rel.clone());
                     }
                     secret_names_selected.insert(var);
                 } else {
@@ -4238,11 +4256,12 @@ fn plan_restore_v2(
     let mut symlinks = HashSet::new();
     let mut non_migratable: BTreeSet<NonMigratableNotice> =
         manifest.non_migratable_paths.iter().cloned().collect();
+    let mut selected_mcp_refs: BTreeSet<String> = BTreeSet::new();
 
     for entry in archive.entries()? {
         let mut entry = entry?;
         let rel = archive_relative(&entry.path()?)?;
-        let Some(_meta) = expected.get(rel.as_path()) else {
+        let Some(meta) = expected.get(rel.as_path()) else {
             return Err(invalid("backup archive contains an unexpected path"));
         };
         verify_tar_entry_safety(&mut entry, &rel, &mut seen, &mut parents, &mut symlinks)?;
@@ -4273,6 +4292,9 @@ fn plan_restore_v2(
             let mut buf = Vec::new();
             entry.read_to_end(&mut buf)?;
             if let Ok(raw_text) = String::from_utf8(buf) {
+                if meta.category == BackupCategory::Mcp {
+                    collect_mcp_secret_refs_from_text(&raw_text, &mut selected_mcp_refs);
+                }
                 let text = if needs_home_rebase {
                     rebase_config_text(&rel, &raw_text, &manifest.home, target_home).0
                 } else {
@@ -4345,10 +4367,12 @@ fn plan_restore_v2(
     let external_dependencies =
         evaluate_restore_dependencies(&manifest.external_dependencies, &manifest.home, target_home);
 
-    let will_restore_secrets = options.with_secrets && !manifest.mcp_secrets.is_empty();
-    let mut reauth_set: BTreeSet<ReauthItem> = manifest.reauth_items.iter().cloned().collect();
-    if !manifest.mcp_secrets.is_empty() && !options.with_secrets {
-        for name in manifest.mcp_secrets.keys() {
+    let selected_secrets =
+        selected_secret_names(&manifest, &selected_restore_entries, &selected_mcp_refs);
+    let will_restore_secrets = options.with_secrets && !selected_secrets.is_empty();
+    let mut reauth_set = filter_reauth_items(&manifest, &selected_restore_entries);
+    if !selected_secrets.is_empty() && !options.with_secrets {
+        for name in &selected_secrets {
             reauth_set.insert(ReauthItem {
                 kind: "mcp-credential".to_string(),
                 name: name.clone(),
@@ -4367,7 +4391,7 @@ fn plan_restore_v2(
         });
     }
 
-    let secret_names_available: Vec<String> = manifest.mcp_secrets.keys().cloned().collect();
+    let secret_names_available: Vec<String> = selected_secrets.into_iter().collect();
     let profiles: Vec<String> = manifest
         .profiles
         .iter()
@@ -5090,10 +5114,10 @@ fn restore_v2_stream(
         for filename in ["active-profile", "current-profile", "profile"] {
             let marker_rel = manifest.omp.join(filename);
             let staged_marker = stage.path().join(&marker_rel);
-            let is_regular =
-                fs::symlink_metadata(&staged_marker).is_ok_and(|meta| meta.file_type().is_file());
-            if is_regular {
-                if let Ok(text) = fs::read_to_string(&staged_marker) {
+            if let Some(resolved_marker) =
+                resolve_staged_path(stage.path(), target_home, &marker_rel)
+            {
+                if let Ok(text) = fs::read_to_string(&resolved_marker) {
                     let selected_name = text
                         .lines()
                         .map(str::trim)
@@ -5107,11 +5131,8 @@ fn restore_v2_stream(
         }
         for filename in ["config.yml", "config.yaml"] {
             let cfg_rel = manifest.omp.join(filename);
-            let staged_cfg = stage.path().join(&cfg_rel);
-            let is_regular =
-                fs::symlink_metadata(&staged_cfg).is_ok_and(|meta| meta.file_type().is_file());
-            if is_regular {
-                if let Ok(text) = fs::read_to_string(&staged_cfg) {
+            if let Some(resolved_cfg) = resolve_staged_path(stage.path(), target_home, &cfg_rel) {
+                if let Ok(text) = fs::read_to_string(&resolved_cfg) {
                     if let Ok(serde_yaml::Value::Mapping(mut map)) =
                         serde_yaml::from_str::<serde_yaml::Value>(&text)
                     {
@@ -5134,7 +5155,7 @@ fn restore_v2_stream(
                                 map,
                             ))
                             .map_err(|e| invalid(format!("failed to serialize {filename}: {e}")))?;
-                            fs::write(&staged_cfg, serialized.as_bytes())?;
+                            fs::write(&resolved_cfg, serialized.as_bytes())?;
                         }
                     }
                 }
@@ -5142,11 +5163,8 @@ fn restore_v2_stream(
         }
         for filename in ["settings.json", "config.json"] {
             let cfg_rel = manifest.omp.join(filename);
-            let staged_cfg = stage.path().join(&cfg_rel);
-            let is_regular =
-                fs::symlink_metadata(&staged_cfg).is_ok_and(|meta| meta.file_type().is_file());
-            if is_regular {
-                if let Ok(text) = fs::read_to_string(&staged_cfg) {
+            if let Some(resolved_cfg) = resolve_staged_path(stage.path(), target_home, &cfg_rel) {
+                if let Ok(text) = fs::read_to_string(&resolved_cfg) {
                     if let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(&text) {
                         let mut modified = false;
                         for key in ["activeProfile", "active_profile"] {
@@ -5166,7 +5184,7 @@ fn restore_v2_stream(
                                 .map_err(|e| {
                                     invalid(format!("failed to serialize {filename}: {e}"))
                                 })?;
-                            fs::write(&staged_cfg, format!("{serialized}\n").as_bytes())?;
+                            fs::write(&resolved_cfg, format!("{serialized}\n").as_bytes())?;
                         }
                     }
                 }
@@ -5183,8 +5201,10 @@ fn restore_v2_stream(
             let should_write = profile_filter.as_ref().is_none_or(|f| f.contains(active));
             if should_write {
                 active_profile_restored = Some(active.clone());
-                let staged_omp = stage.path().join(&manifest.omp);
-                if detect_disk_active_profile(&staged_omp).as_deref() != Some(active.as_str()) {
+                if detect_disk_active_profile_in_stage(stage.path(), target_home, &manifest.omp)
+                    .as_deref()
+                    != Some(active.as_str())
+                {
                     let marker_dest = target_home.join(&active_marker_rel);
                     if path_exists(&marker_dest)? && !options.force {
                         return Err(io::Error::new(
@@ -5198,6 +5218,11 @@ fn restore_v2_stream(
                     let staged_marker = stage.path().join(&active_marker_rel);
                     if let Some(p) = staged_marker.parent() {
                         fs::create_dir_all(p)?;
+                    }
+                    if fs::symlink_metadata(&staged_marker)
+                        .is_ok_and(|meta| meta.file_type().is_symlink())
+                    {
+                        fs::remove_file(&staged_marker)?;
                     }
                     fs::write(&staged_marker, format!("{active}\n"))?;
                     if !staged_relatives.contains(&active_marker_rel) {
@@ -5261,15 +5286,21 @@ fn restore_v2_stream(
         }
     }
 
+    let staged_mcp_refs =
+        collect_staged_mcp_secret_refs(stage.path(), target_home, &manifest, &staged_relatives);
+    let selected_secrets =
+        selected_secret_names(&manifest, &selected_restore_entries, &staged_mcp_refs);
     let mut secrets_restored_count = 0usize;
-    let mut reauth_set: BTreeSet<ReauthItem> = manifest.reauth_items.iter().cloned().collect();
-    if options.with_secrets && !manifest.mcp_secrets.is_empty() {
-        for (k, v) in &manifest.mcp_secrets {
-            env_to_write.insert(k.clone(), v.clone());
+    let mut reauth_set = filter_reauth_items(&manifest, &selected_restore_entries);
+    if options.with_secrets && !selected_secrets.is_empty() {
+        for k in &selected_secrets {
+            if let Some(v) = manifest.mcp_secrets.get(k) {
+                env_to_write.insert(k.clone(), v.clone());
+                secrets_restored_count += 1;
+            }
         }
-        secrets_restored_count = manifest.mcp_secrets.len();
-    } else if !manifest.mcp_secrets.is_empty() {
-        for name in manifest.mcp_secrets.keys() {
+    } else if !selected_secrets.is_empty() {
+        for name in &selected_secrets {
             reauth_set.insert(ReauthItem {
                 kind: "mcp-credential".to_string(),
                 name: name.clone(),
@@ -5522,54 +5553,189 @@ fn rebase_symlink_target(
     Ok(raw_target.to_path_buf())
 }
 
-fn detect_disk_active_profile(omp_root: &Path) -> Option<String> {
+fn resolve_staged_path(stage_root: &Path, target_home: &Path, rel: &Path) -> Option<PathBuf> {
+    let mut current = clean_relative_path(rel).ok()?;
+    for _ in 0..40 {
+        let comps: Vec<_> = current.components().collect();
+        let mut probe = stage_root.to_path_buf();
+        let mut expanded = false;
+        for (idx, comp) in comps.iter().enumerate() {
+            probe.push(comp.as_os_str());
+            let meta = fs::symlink_metadata(&probe).ok()?;
+            if meta.file_type().is_symlink() {
+                let raw_target = fs::read_link(&probe).ok()?;
+                let next_rel = if raw_target.is_absolute() {
+                    let suffix = strip_home_prefix(&raw_target, target_home)?;
+                    clean_relative_path(&suffix).ok()?
+                } else {
+                    let mut rel_parts: Vec<std::ffi::OsString> = current
+                        .components()
+                        .take(idx)
+                        .filter_map(|c| match c {
+                            Component::Normal(p) => Some(p.to_os_string()),
+                            _ => None,
+                        })
+                        .collect();
+                    for tcomp in raw_target.components() {
+                        match tcomp {
+                            Component::CurDir => {}
+                            Component::Normal(p) => rel_parts.push(p.to_os_string()),
+                            Component::ParentDir => {
+                                rel_parts.pop()?;
+                            }
+                            _ => return None,
+                        }
+                    }
+                    rel_parts.into_iter().collect()
+                };
+                let mut next_full = next_rel;
+                for rest in &comps[idx + 1..] {
+                    next_full.push(rest.as_os_str());
+                }
+                current = clean_relative_path(&next_full).ok()?;
+                expanded = true;
+                break;
+            }
+        }
+        if !expanded {
+            return probe.is_file().then_some(probe);
+        }
+    }
+    None
+}
+
+fn detect_disk_active_profile_in_stage(
+    stage_root: &Path,
+    target_home: &Path,
+    omp_rel: &Path,
+) -> Option<String> {
     for filename in ["active-profile", "current-profile", "profile"] {
-        let path = omp_root.join(filename);
-        if let Ok(text) = fs::read_to_string(&path) {
-            if let Some(line) = text
-                .lines()
-                .map(str::trim)
-                .find(|line| !line.is_empty() && !line.starts_with('#'))
-            {
-                return Some(line.to_string());
+        if let Some(path) = resolve_staged_path(stage_root, target_home, &omp_rel.join(filename)) {
+            if let Ok(text) = fs::read_to_string(&path) {
+                if let Some(line) = text
+                    .lines()
+                    .map(str::trim)
+                    .find(|line| !line.is_empty() && !line.starts_with('#'))
+                {
+                    return Some(line.to_string());
+                }
             }
         }
     }
     for filename in ["config.yml", "config.yaml"] {
-        let path = omp_root.join(filename);
-        if let Ok(text) = fs::read_to_string(&path) {
-            if let Ok(yaml) = serde_yaml::from_str::<serde_yaml::Value>(&text) {
-                for key in ["activeProfile", "active_profile"] {
-                    if let Some(name) = yaml
-                        .get(key)
-                        .and_then(serde_yaml::Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        return Some(name.to_string());
+        if let Some(path) = resolve_staged_path(stage_root, target_home, &omp_rel.join(filename)) {
+            if let Ok(text) = fs::read_to_string(&path) {
+                if let Ok(yaml) = serde_yaml::from_str::<serde_yaml::Value>(&text) {
+                    for key in ["activeProfile", "active_profile"] {
+                        if let Some(name) = yaml
+                            .get(key)
+                            .and_then(serde_yaml::Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            return Some(name.to_string());
+                        }
                     }
                 }
             }
         }
     }
     for filename in ["settings.json", "config.json"] {
-        let path = omp_root.join(filename);
-        if let Ok(text) = fs::read_to_string(&path) {
-            if let Ok(json) = serde_json::from_str::<Value>(&text) {
-                for key in ["activeProfile", "active_profile"] {
-                    if let Some(name) = json
-                        .get(key)
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        return Some(name.to_string());
+        if let Some(path) = resolve_staged_path(stage_root, target_home, &omp_rel.join(filename)) {
+            if let Ok(text) = fs::read_to_string(&path) {
+                if let Ok(json) = serde_json::from_str::<Value>(&text) {
+                    for key in ["activeProfile", "active_profile"] {
+                        if let Some(name) = json
+                            .get(key)
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            return Some(name.to_string());
+                        }
                     }
                 }
             }
         }
     }
     None
+}
+
+fn collect_mcp_secret_refs_from_text(text: &str, out: &mut BTreeSet<String>) {
+    if let Ok(doc) = serde_json::from_str::<Value>(text) {
+        collect_mcp_env_refs(&doc, out);
+        collect_bare_mcp_env_refs(&doc, out);
+    } else if let Ok(yaml) = serde_yaml::from_str::<serde_yaml::Value>(text) {
+        if let Ok(doc) = serde_json::to_value(yaml) {
+            collect_mcp_env_refs(&doc, out);
+            collect_bare_mcp_env_refs(&doc, out);
+        }
+    }
+}
+
+fn collect_staged_mcp_secret_refs(
+    stage_root: &Path,
+    target_home: &Path,
+    manifest: &ManifestV2,
+    staged_relatives: &[PathBuf],
+) -> BTreeSet<String> {
+    let mcp_paths: BTreeSet<&Path> = manifest
+        .entries
+        .iter()
+        .filter(|e| e.category == BackupCategory::Mcp)
+        .map(|e| e.relative.as_path())
+        .collect();
+    let mut referenced = BTreeSet::new();
+    for rel in staged_relatives {
+        if !mcp_paths.contains(rel.as_path()) {
+            continue;
+        }
+        if let Some(path) = resolve_staged_path(stage_root, target_home, rel) {
+            if let Ok(text) = fs::read_to_string(&path) {
+                collect_mcp_secret_refs_from_text(&text, &mut referenced);
+            }
+        }
+    }
+    referenced
+}
+
+fn selected_secret_names(
+    manifest: &ManifestV2,
+    selected_restore_entries: &BTreeSet<PathBuf>,
+    referenced_in_selected_mcp: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    manifest
+        .mcp_secrets
+        .keys()
+        .filter(|name| {
+            referenced_in_selected_mcp.contains(*name)
+                || manifest
+                    .mcp_secret_sources
+                    .get(*name)
+                    .is_some_and(|srcs| srcs.iter().any(|p| selected_restore_entries.contains(p)))
+        })
+        .cloned()
+        .collect()
+}
+
+fn filter_reauth_items(
+    manifest: &ManifestV2,
+    selected_restore_entries: &BTreeSet<PathBuf>,
+) -> BTreeSet<ReauthItem> {
+    let all_entries: BTreeSet<&Path> = manifest
+        .entries
+        .iter()
+        .map(|e| e.relative.as_path())
+        .collect();
+    manifest
+        .reauth_items
+        .iter()
+        .filter(|item| {
+            let src_path = Path::new(&item.source);
+            !all_entries.contains(src_path) || selected_restore_entries.contains(src_path)
+        })
+        .cloned()
+        .collect()
 }
 
 // ── Human-Readable Preview & Outcome Formatting ──────────────────────────────
@@ -11567,5 +11733,246 @@ mod tests {
             err.to_string().contains("missing path component"),
             "unexpected error: {err}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_with_symlinked_active_profile_selector_never_escapes_staging() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Part A: selector symlink target IS captured (`selectors/current`) -> clean restore preserves symlink.
+        let src_a = dir.path().join("src_a");
+        fs::create_dir_all(src_a.join(".omp/profiles/work")).unwrap();
+        fs::create_dir_all(src_a.join("selectors")).unwrap();
+        fs::write(src_a.join("selectors/current"), "work\n").unwrap();
+        fs::write(
+            src_a.join(".omp/profiles/work/settings.json"),
+            r#"{"theme":"work"}"#,
+        )
+        .unwrap();
+        let src_a = src_a.canonicalize().unwrap();
+        std::os::unix::fs::symlink(
+            src_a.join("selectors/current"),
+            src_a.join(".omp/active-profile"),
+        )
+        .unwrap();
+
+        let archive_a = dir.path().join("selector-captured.age");
+        let built_a = build_capture_for_home(
+            &src_a,
+            &src_a.join(".config/synapse"),
+            &BTreeMap::new(),
+            &CaptureOptions {
+                output: Some(archive_a.clone()),
+                ..CaptureOptions::default()
+            },
+        )
+        .unwrap();
+        capture_v2_to(&archive_a, &built_a, passphrase()).unwrap();
+
+        let target_a = dir.path().join("target_a");
+        fs::create_dir_all(&target_a).unwrap();
+        let target_a = target_a.canonicalize().unwrap();
+        restore_any_from(
+            &archive_a,
+            &target_a,
+            &target_a.join(".config/synapse"),
+            passphrase(),
+            &RestoreOptions {
+                trust: true,
+                confirm_stopped: true,
+                ..RestoreOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_link(target_a.join(".omp/active-profile")).unwrap(),
+            target_a.join("selectors/current")
+        );
+        assert_eq!(
+            fs::read_to_string(target_a.join(".omp/active-profile")).unwrap(),
+            "work\n"
+        );
+
+        // Part B: selector symlink target (`selectors/current.jsonl`) is excluded (Conversations),
+        // so `.omp/active-profile` symlink in staging points at unrestored `target/selectors/current.jsonl`.
+        // Restore must neither fail on clean target nor overwrite a live target file before transaction!
+        let src_b = dir.path().join("src_b");
+        fs::create_dir_all(src_b.join(".omp/profiles/work")).unwrap();
+        fs::create_dir_all(src_b.join("selectors")).unwrap();
+        fs::write(src_b.join("selectors/current.jsonl"), "work\n").unwrap();
+        fs::write(
+            src_b.join(".omp/profiles/work/settings.json"),
+            r#"{"theme":"work"}"#,
+        )
+        .unwrap();
+        let src_b = src_b.canonicalize().unwrap();
+        std::os::unix::fs::symlink(
+            src_b.join("selectors/current.jsonl"),
+            src_b.join(".omp/active-profile"),
+        )
+        .unwrap();
+
+        let archive_b = dir.path().join("selector-excluded.age");
+        let mut built_b = build_capture_for_home(
+            &src_b,
+            &src_b.join(".config/synapse"),
+            &BTreeMap::new(),
+            &CaptureOptions {
+                output: Some(archive_b.clone()),
+                ..CaptureOptions::default()
+            },
+        )
+        .unwrap();
+        // Simulate an archive that recorded `active_profile = Some("work")` and `.omp/active-profile`
+        // symlink without carrying its target file (`selectors/current.jsonl`).
+        built_b
+            .files
+            .retain(|f| f.relative != Path::new("selectors/current.jsonl"));
+        built_b
+            .manifest
+            .entries
+            .retain(|e| e.relative != Path::new("selectors/current.jsonl"));
+        built_b.manifest.layout_link_targets.clear();
+        capture_v2_to(&archive_b, &built_b, passphrase()).unwrap();
+
+        let clean_b = dir.path().join("clean_b");
+        fs::create_dir_all(&clean_b).unwrap();
+        let clean_b = clean_b.canonicalize().unwrap();
+        restore_any_from(
+            &archive_b,
+            &clean_b,
+            &clean_b.join(".config/synapse"),
+            passphrase(),
+            &RestoreOptions {
+                trust: true,
+                confirm_stopped: true,
+                ..RestoreOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(!fs::symlink_metadata(clean_b.join(".omp/active-profile"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            fs::read_to_string(clean_b.join(".omp/active-profile")).unwrap(),
+            "work\n"
+        );
+
+        let existing_b = dir.path().join("existing_b");
+        fs::create_dir_all(existing_b.join("selectors")).unwrap();
+        fs::write(
+            existing_b.join("selectors/current.jsonl"),
+            "LIVE_DO_NOT_TOUCH\n",
+        )
+        .unwrap();
+        let existing_b = existing_b.canonicalize().unwrap();
+        restore_any_from(
+            &archive_b,
+            &existing_b,
+            &existing_b.join(".config/synapse"),
+            passphrase(),
+            &RestoreOptions {
+                force: true,
+                trust: true,
+                confirm_stopped: true,
+                ..RestoreOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(existing_b.join("selectors/current.jsonl")).unwrap(),
+            "LIVE_DO_NOT_TOUCH\n"
+        );
+        assert_eq!(
+            fs::read_to_string(existing_b.join(".omp/active-profile")).unwrap(),
+            "work\n"
+        );
+    }
+
+    #[test]
+    fn selective_profile_restore_with_secrets_only_writes_selected_profile_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_home = dir.path().join("src_home");
+        fs::create_dir_all(src_home.join(".omp/agent")).unwrap();
+        fs::create_dir_all(src_home.join(".omp/profiles/work/agent")).unwrap();
+        fs::write(
+            src_home.join(".omp/agent/mcp.json"),
+            r#"{"mcpServers":{"def_srv":{"command":"node","env":{"TOKEN":"def-literal-secret"}}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            src_home.join(".omp/profiles/work/agent/mcp.json"),
+            r#"{"mcpServers":{"work_srv":{"command":"node","env":{"WORK_API_KEY":"work-literal-secret"}}}}"#,
+        )
+        .unwrap();
+        let src_home = src_home.canonicalize().unwrap();
+
+        let archive = dir.path().join("multi-profile-secrets.age");
+        let built = build_capture_for_home(
+            &src_home,
+            &src_home.join(".config/synapse"),
+            &BTreeMap::new(),
+            &CaptureOptions {
+                output: Some(archive.clone()),
+                with_secrets: true,
+                ..CaptureOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(built.manifest.mcp_secrets.len(), 2);
+        capture_v2_to(&archive, &built, passphrase()).unwrap();
+
+        let target = dir.path().join("target");
+        let target_cfg = target.join(".config/synapse");
+        fs::create_dir_all(&target_cfg).unwrap();
+        let target = target.canonicalize().unwrap();
+        let target_cfg = target.join(".config/synapse");
+
+        let work_key = "SYNAPSE_MCP_WORK_WORK_SRV_ENV_WORK_API_KEY";
+        let def_key = "SYNAPSE_MCP_DEFAULT_DEF_SRV_ENV_TOKEN";
+        fs::write(
+            target_cfg.join("secrets.env"),
+            format!("export {work_key}='existing-work-secret'\n"),
+        )
+        .unwrap();
+
+        let plan = plan_restore_for_home(
+            &archive,
+            &target,
+            &target_cfg,
+            &RestoreOptions {
+                profiles: vec!["default".to_string()],
+                with_secrets: true,
+                ..RestoreOptions::default()
+            },
+            passphrase(),
+        )
+        .unwrap();
+        assert_eq!(plan.secret_names_available, vec![def_key.to_string()]);
+        assert!(plan.will_restore_secrets);
+
+        let outcome = restore_any_from(
+            &archive,
+            &target,
+            &target_cfg,
+            passphrase(),
+            &RestoreOptions {
+                profiles: vec!["default".to_string()],
+                with_secrets: true,
+                force: true,
+                trust: true,
+                confirm_stopped: true,
+                ..RestoreOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome.secrets_restored_count, 1);
+
+        let env_text = fs::read_to_string(target_cfg.join("secrets.env")).unwrap();
+        assert!(env_text.contains(&format!("{def_key}='def-literal-secret'")));
+        assert!(env_text.contains(&format!("{work_key}='existing-work-secret'")));
+        assert!(!env_text.contains("work-literal-secret"));
     }
 }
