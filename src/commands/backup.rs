@@ -2724,6 +2724,15 @@ fn discover_unmanaged_plugin_names(profile_dir: &Path) -> BTreeSet<String> {
     unmanaged
 }
 
+fn is_omp_credential_filename(file_name: &str) -> bool {
+    matches!(
+        file_name,
+        ".env" | "auth.json" | "oauth.json" | "tokens.json" | "credentials.json"
+    ) || file_name.starts_with("oauth-")
+        || file_name.ends_with(".pem")
+        || file_name.ends_with(".key")
+}
+
 fn classify_omp_subpath(subpath: &Path) -> BackupCategory {
     classify_omp_subpath_with_plugins(subpath, &BTreeSet::new())
 }
@@ -2732,6 +2741,11 @@ fn classify_omp_subpath_with_plugins(
     subpath: &Path,
     unmanaged_plugins: &BTreeSet<String>,
 ) -> BackupCategory {
+    let file_name = subpath
+        .file_name()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+
     if !unmanaged_plugins.is_empty() {
         let raw_parts: Vec<&str> = subpath
             .components()
@@ -2769,6 +2783,9 @@ fn classify_omp_subpath_with_plugins(
                 }) {
                     return BackupCategory::Caches;
                 }
+                if is_omp_credential_filename(&file_name) {
+                    return BackupCategory::Credentials;
+                }
                 return BackupCategory::Plugins;
             }
         }
@@ -2781,10 +2798,6 @@ fn classify_omp_subpath_with_plugins(
             _ => None,
         })
         .collect();
-    let file_name = subpath
-        .file_name()
-        .map(|s| s.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
 
     // Browser profiles & headless browser dirs.
     if components.iter().any(|c| {
@@ -2840,13 +2853,7 @@ fn classify_omp_subpath_with_plugins(
     }
 
     // Credentials / OAuth / .env inside OMP.
-    if matches!(
-        file_name.as_str(),
-        ".env" | "auth.json" | "oauth.json" | "tokens.json" | "credentials.json"
-    ) || file_name.starts_with("oauth-")
-        || file_name.ends_with(".pem")
-        || file_name.ends_with(".key")
-    {
+    if is_omp_credential_filename(&file_name) {
         return BackupCategory::Credentials;
     }
 
@@ -3772,28 +3779,41 @@ fn strip_home_prefix(path: &Path, home: &Path) -> Option<PathBuf> {
     None
 }
 
-fn normalize_link_join(base: Option<&Path>, target: &Path) -> io::Result<PathBuf> {
+fn resolve_link_join_posix(base: Option<&Path>, target: &Path) -> io::Result<PathBuf> {
     let raw = if target.is_absolute() {
         target.to_path_buf()
     } else {
         base.ok_or_else(|| invalid("symlink has no parent"))?
             .join(target)
     };
-    let mut normalized = PathBuf::new();
+    let mut resolved = PathBuf::new();
     for component in raw.components() {
         match component {
-            Component::RootDir => normalized.push(component.as_os_str()),
+            Component::RootDir => resolved.push(component.as_os_str()),
             Component::CurDir => {}
             Component::ParentDir => {
-                if !normalized.pop() {
+                // On POSIX filesystems, symlink components preceding `..` resolve before
+                // stepping to the parent directory.
+                if let Ok(canon) = fs::canonicalize(&resolved) {
+                    resolved = canon;
+                } else if fs::symlink_metadata(&resolved)
+                    .is_ok_and(|meta| meta.file_type().is_symlink())
+                {
+                    return Err(invalid("cannot traverse '..' across unresolved symlink"));
+                } else if !resolved.as_os_str().is_empty() && !resolved.exists() {
+                    return Err(invalid(
+                        "cannot traverse '..' across missing path component",
+                    ));
+                }
+                if !resolved.pop() {
                     return Err(invalid("symlink escapes root directory"));
                 }
             }
-            Component::Normal(part) => normalized.push(part),
+            Component::Normal(part) => resolved.push(part),
             Component::Prefix(_) => return Err(invalid("unsupported path prefix in symlink")),
         }
     }
-    Ok(normalized)
+    Ok(resolved)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3809,7 +3829,7 @@ fn collect_intra_home_link_chain(
     deferred_layout_links: Option<&mut Vec<DeferredLayoutLink>>,
     deferred_profile: Option<&str>,
 ) -> io::Result<Option<PathBuf>> {
-    let start_norm = normalize_link_join(None, start_link)?;
+    let start_norm = resolve_link_join_posix(None, start_link)?;
     let mut current = start_norm.clone();
     let mut hops: Vec<(PathBuf, fs::Metadata)> = Vec::new();
     let start_meta = match fs::symlink_metadata(start_link) {
@@ -3842,11 +3862,11 @@ fn collect_intra_home_link_chain(
                     hops.push((ancestor_rel, meta));
                 }
                 let target = fs::read_link(&ancestor)?;
-                let mut next = normalize_link_join(ancestor.parent(), &target)?;
+                let mut next = resolve_link_join_posix(ancestor.parent(), &target)?;
                 for rest in &components[idx + 1..] {
                     next.push(rest.as_os_str());
                 }
-                current = normalize_link_join(None, &next)?;
+                current = resolve_link_join_posix(None, &next)?;
                 expanded = true;
                 break;
             }
@@ -4078,14 +4098,22 @@ fn capture_v2_to(output: &Path, built: &BuiltCapture, passphrase: SecretString) 
             if file.is_symlink {
                 let raw_target = fs::read_link(&src_path)?;
                 let target = if raw_target.is_absolute() {
-                    if let Ok(norm) = normalize_link_join(None, &raw_target) {
-                        if let Some(rel_target) = strip_home_prefix(&norm, &built.manifest.home) {
-                            built.manifest.home.join(rel_target)
-                        } else {
+                    match resolve_link_join_posix(None, &raw_target) {
+                        Ok(resolved) => {
+                            if let Some(rel_target) =
+                                strip_home_prefix(&resolved, &built.manifest.home)
+                            {
+                                built.manifest.home.join(rel_target)
+                            } else {
+                                resolved
+                            }
+                        }
+                        Err(err) => {
+                            if strip_home_prefix(&raw_target, &built.manifest.home).is_some() {
+                                return Err(err);
+                            }
                             raw_target
                         }
-                    } else {
-                        raw_target
                     }
                 } else {
                     raw_target
@@ -11241,5 +11269,179 @@ mod tests {
             target.join("agent-state")
         );
         assert!(target.join(".omp/agent/mcp.json").exists());
+    }
+
+    #[test]
+    fn unmanaged_local_plugin_credentials_are_excluded_from_plugins_and_essentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_home = dir.path().join("src_home");
+        fs::create_dir_all(src_home.join(".omp/plugins/node_modules/local-tool/certs")).unwrap();
+        fs::write(
+            src_home.join(".omp/plugins/omp-plugins.lock.json"),
+            r#"{"plugins":{"local-tool":{}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            src_home.join(".omp/plugins/node_modules/local-tool/index.js"),
+            "export default 1;\n",
+        )
+        .unwrap();
+        fs::write(
+            src_home.join(".omp/plugins/node_modules/local-tool/.env"),
+            "API_KEY=super-secret\n",
+        )
+        .unwrap();
+        fs::write(
+            src_home.join(".omp/plugins/node_modules/local-tool/auth.json"),
+            r#"{"token":"secret"}"#,
+        )
+        .unwrap();
+        fs::write(
+            src_home.join(".omp/plugins/node_modules/local-tool/certs/dev.key"),
+            "PRIVATE KEY\n",
+        )
+        .unwrap();
+        let src_home = src_home.canonicalize().unwrap();
+
+        let ess_path = dir.path().join("ess.age");
+        let built_ess = build_capture_for_home(
+            &src_home,
+            &src_home.join(".config/synapse"),
+            &BTreeMap::new(),
+            &CaptureOptions {
+                output: Some(ess_path.clone()),
+                ..CaptureOptions::default()
+            },
+        )
+        .unwrap();
+        let captured: BTreeSet<&Path> = built_ess
+            .manifest
+            .entries
+            .iter()
+            .map(|e| e.relative.as_path())
+            .collect();
+        assert!(captured.contains(Path::new(".omp/plugins/node_modules/local-tool/index.js")));
+        assert!(!captured.contains(Path::new(".omp/plugins/node_modules/local-tool/.env")));
+        assert!(!captured.contains(Path::new(".omp/plugins/node_modules/local-tool/auth.json")));
+        assert!(!captured.contains(Path::new(
+            ".omp/plugins/node_modules/local-tool/certs/dev.key"
+        )));
+
+        let plugins_only_path = dir.path().join("plugins-only.age");
+        let built_plugins = build_capture_for_home(
+            &src_home,
+            &src_home.join(".config/synapse"),
+            &BTreeMap::new(),
+            &CaptureOptions {
+                output: Some(plugins_only_path),
+                only_categories: Some(vec![BackupCategory::Plugins]),
+                ..CaptureOptions::default()
+            },
+        )
+        .unwrap();
+        let plugin_entries: BTreeSet<&Path> = built_plugins
+            .manifest
+            .entries
+            .iter()
+            .map(|e| e.relative.as_path())
+            .collect();
+        assert!(plugin_entries.contains(Path::new(".omp/plugins/node_modules/local-tool/index.js")));
+        assert!(!plugin_entries.contains(Path::new(".omp/plugins/node_modules/local-tool/.env")));
+        assert!(
+            !plugin_entries.contains(Path::new(".omp/plugins/node_modules/local-tool/auth.json"))
+        );
+        assert!(!plugin_entries.contains(Path::new(
+            ".omp/plugins/node_modules/local-tool/certs/dev.key"
+        )));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn absolute_symlink_target_with_parent_dir_across_symlink_preserves_posix_semantics() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_home = dir.path().join("src_home");
+        fs::create_dir_all(src_home.join(".omp")).unwrap();
+        fs::create_dir_all(src_home.join("skills")).unwrap();
+        fs::create_dir_all(src_home.join("projects/nested")).unwrap();
+        fs::create_dir_all(src_home.join("projects/skills")).unwrap();
+        fs::write(src_home.join("skills/wrong.md"), "# wrong\n").unwrap();
+        fs::write(src_home.join("projects/skills/right.md"), "# right\n").unwrap();
+        let src_home = src_home.canonicalize().unwrap();
+
+        std::os::unix::fs::symlink(src_home.join("projects/nested"), src_home.join("alias"))
+            .unwrap();
+        std::os::unix::fs::symlink(
+            src_home.join("alias/../skills"),
+            src_home.join(".omp/skills"),
+        )
+        .unwrap();
+
+        let backup_path = dir.path().join("posix-link.age");
+        let built = build_capture_for_home(
+            &src_home,
+            &src_home.join(".config/synapse"),
+            &BTreeMap::new(),
+            &CaptureOptions {
+                output: Some(backup_path.clone()),
+                ..CaptureOptions::default()
+            },
+        )
+        .unwrap();
+        let captured: BTreeSet<&Path> = built
+            .manifest
+            .entries
+            .iter()
+            .map(|e| e.relative.as_path())
+            .collect();
+        assert!(captured.contains(Path::new("projects/skills/right.md")));
+        assert!(!captured.contains(Path::new("skills/wrong.md")));
+        capture_v2_to(&backup_path, &built, passphrase()).unwrap();
+
+        let target = dir.path().join("target");
+        fs::create_dir_all(&target).unwrap();
+        let target = target.canonicalize().unwrap();
+        restore_any_from(
+            &backup_path,
+            &target,
+            &target.join(".config/synapse"),
+            passphrase(),
+            &RestoreOptions {
+                trust: true,
+                confirm_stopped: true,
+                ..RestoreOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_link(target.join(".omp/skills")).unwrap(),
+            target.join("projects/skills")
+        );
+        assert!(target.join(".omp/skills/right.md").exists());
+        assert!(!target.join(".omp/skills/wrong.md").exists());
+
+        // Broken intra-home `..` traversal must be rejected rather than lexically rewritten.
+        let bad_home = dir.path().join("bad_home");
+        fs::create_dir_all(bad_home.join(".omp")).unwrap();
+        let bad_home = bad_home.canonicalize().unwrap();
+        std::os::unix::fs::symlink(
+            bad_home.join("missing/../skills"),
+            bad_home.join(".omp/skills"),
+        )
+        .unwrap();
+        let built_bad = build_capture_for_home(
+            &bad_home,
+            &bad_home.join(".config/synapse"),
+            &BTreeMap::new(),
+            &CaptureOptions {
+                output: Some(dir.path().join("bad.age")),
+                ..CaptureOptions::default()
+            },
+        )
+        .unwrap();
+        let err = capture_v2_to(&dir.path().join("bad.age"), &built_bad, passphrase()).unwrap_err();
+        assert!(
+            err.to_string().contains("missing path component"),
+            "unexpected error: {err}"
+        );
     }
 }

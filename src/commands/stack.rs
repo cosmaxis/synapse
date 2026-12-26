@@ -2173,7 +2173,12 @@ fn restore_mcp(path: &Path, portable: &Value, force: bool) -> io::Result<()> {
             ));
             if !backup.exists() {
                 fs::create_dir_all(path.parent().unwrap_or_else(|| Path::new(".")))?;
-                fs::copy(path, backup)?;
+                fs::copy(path, &backup)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&backup, fs::Permissions::from_mode(0o600))?;
+                }
             }
         }
     }
@@ -2649,7 +2654,12 @@ fn string_map(value: Option<&Value>) -> io::Result<BTreeMap<String, String>> {
 
 fn write_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
     let json = serde_json::to_value(value).map_err(|error| invalid_data(error.to_string()))?;
-    write_json_value(path, &json)
+    let bytes =
+        serde_json::to_vec_pretty(&json).map_err(|error| invalid_data(error.to_string()))?;
+    let mut payload = Vec::with_capacity(bytes.len() + 1);
+    payload.extend_from_slice(&bytes);
+    payload.push(b'\n');
+    write_bytes_atomic_with_mode(path, &payload, 0o644)
 }
 
 fn write_json_value(path: &Path, value: &Value) -> io::Result<()> {
@@ -2666,6 +2676,19 @@ fn write_text_atomic(path: &Path, text: &str) -> io::Result<()> {
 }
 
 fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path)
+            .map(|m| m.permissions().mode() & 0o600)
+            .unwrap_or(0o600)
+    };
+    #[cfg(not(unix))]
+    let mode = 0o600;
+    write_bytes_atomic_with_mode(path, bytes, mode)
+}
+
+fn write_bytes_atomic_with_mode(path: &Path, bytes: &[u8], _mode: u32) -> io::Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -2679,7 +2702,7 @@ fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     {
         use std::os::unix::fs::PermissionsExt;
         tmp.as_file()
-            .set_permissions(fs::Permissions::from_mode(0o644))?;
+            .set_permissions(fs::Permissions::from_mode(_mode))?;
     }
     tmp.persist(path).map_err(|error| error.error)?;
     Ok(())
@@ -7063,6 +7086,66 @@ mod tests {
         assert!(
             !logged.contains("checkout"),
             "checkout must not run when git status fails:\n{logged}"
+        );
+
+        fs::remove_dir_all(temp).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_profile_settings_and_mcp_preserve_private_0600_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tmpdir("private-config-perms");
+        let home = temp.join("home");
+        let omp = home.join(".omp");
+        let agent = omp.join("agent");
+        fs::create_dir_all(&agent).unwrap();
+
+        let settings_path = omp.join("settings.json");
+        fs::write(&settings_path, r#"{"api_token":"local-secret"}"#).unwrap();
+        fs::set_permissions(&settings_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let yaml_path = omp.join("config.yml");
+        fs::write(&yaml_path, "api_token: yaml-secret\n").unwrap();
+        fs::set_permissions(&yaml_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let mcp_path = agent.join("mcp.json");
+        fs::write(
+            &mcp_path,
+            r#"{"mcpServers":{"retained":{"command":"node","env":{"TOKEN":"raw-secret"}}}}"#,
+        )
+        .unwrap();
+        fs::set_permissions(&mcp_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let incoming_settings = serde_json::json!({
+            "settings.json": { "theme": "nord" },
+            "config.yml": { "editor": "nvim" }
+        });
+        restore_profile_settings(&omp, &agent, &home, &incoming_settings).unwrap();
+        assert_eq!(
+            fs::metadata(&settings_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(&yaml_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let portable_mcp = serde_json::json!({
+            "mcpServers": {
+                "new_srv": { "command": "npx", "args": ["srv"] }
+            }
+        });
+        restore_mcp(&mcp_path, &portable_mcp, false).unwrap();
+        assert_eq!(
+            fs::metadata(&mcp_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let backup_path = agent.join("mcp.json.synapse-backup");
+        assert_eq!(
+            fs::metadata(&backup_path).unwrap().permissions().mode() & 0o777,
+            0o600
         );
 
         fs::remove_dir_all(temp).ok();

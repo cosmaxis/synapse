@@ -26,6 +26,13 @@ pub fn run(dry_run: bool) -> io::Result<()> {
         return Ok(());
     }
 
+    let cfg_dir = crate::state::config_dir();
+    let mut secret_dirs = vec![cfg_dir.clone()];
+    let default_cfg_dir = home.join(".config").join("synapse");
+    if default_cfg_dir != cfg_dir {
+        secret_dirs.push(default_cfg_dir);
+    }
+
     if dry_run {
         println!("Would configure:");
         for sh in &shells_found {
@@ -48,6 +55,20 @@ pub fn run(dry_run: bool) -> io::Result<()> {
                 "would create"
             };
             println!("        completions: {} — {comp_verdict}", comp.display());
+
+            if *sh == Shell::Fish {
+                for dir in &secret_dirs {
+                    let env_path = dir.join("secrets.env");
+                    let fish_path = crate::secrets::local_fish_environment_path_for(dir);
+                    if env_path.exists() && !fish_path.exists() {
+                        println!(
+                            "        secrets: {} → {} — would generate",
+                            env_path.display(),
+                            fish_path.display()
+                        );
+                    }
+                }
+            }
         }
         return Ok(());
     }
@@ -56,6 +77,32 @@ pub fn run(dry_run: bool) -> io::Result<()> {
     let mut rc_failures: Vec<String> = Vec::new();
 
     for sh in &shells_found {
+        if *sh == Shell::Fish {
+            let mut migration_failed = false;
+            for dir in &secret_dirs {
+                match crate::secrets::ensure_fish_environment_migrated_at(dir) {
+                    Ok(Some(fish_path)) => {
+                        println!(
+                            "  fish  → {} (migrated from secrets.env)",
+                            fish_path.display()
+                        );
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        eprintln!(
+                            "  warning: could not migrate {} for fish: {e}",
+                            dir.join("secrets.env").display()
+                        );
+                        rc_failures.push(format!("{}: {e}", dir.join("secrets.env").display()));
+                        migration_failed = true;
+                    }
+                }
+            }
+            if migration_failed {
+                continue;
+            }
+        }
+
         // Completions first: the rc line we write must point at a real file.
         match write_completions(*sh, &home) {
             Ok(path) => println!("  completions → {}", path.display()),
@@ -315,5 +362,52 @@ mod tests {
         assert!(steps.contains("Updated shell config"));
         assert!(steps.contains("source ~/.zshrc"));
         assert!(!steps.contains("Nothing was installed."));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn setup_run_migrates_secrets_env_before_switching_fish_loader() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _guard = crate::test_utils::XDG_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        let cfg = dir.path().join("xdg/synapse");
+        let fish_rc = shell::Shell::Fish.rc_path(&home);
+        fs::create_dir_all(fish_rc.parent().unwrap()).unwrap();
+        fs::create_dir_all(&cfg).unwrap();
+        fs::write(
+            &fish_rc,
+            "# >>> synapse >>>\n# Synapse encrypted secrets\nset -g synapse_secrets \"$HOME/.config/synapse/secrets.env\"\n# <<< synapse <<<\n",
+        )
+        .unwrap();
+        let env_path = cfg.join("secrets.env");
+        fs::write(&env_path, "export DEMO_API_KEY='legacy-secret-value'\n").unwrap();
+        fs::set_permissions(&env_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let mut env = EnvGuard::new();
+        env.set("HOME", &home);
+        env.set("XDG_CONFIG_HOME", dir.path().join("xdg"));
+        env.set("SHELL", "/usr/bin/fish");
+
+        // Dry run must leave disk untouched.
+        run(true).unwrap();
+        let fish_path = cfg.join("secrets.fish");
+        assert!(!fish_path.exists());
+
+        // Real run migrates secrets.env -> secrets.fish (0600) and switches config.fish to secrets.fish.
+        run(false).unwrap();
+        assert!(fish_path.exists());
+        assert_eq!(
+            fs::metadata(&fish_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let fish_secrets = fs::read_to_string(&fish_path).unwrap();
+        assert!(fish_secrets.contains("set -gx DEMO_API_KEY 'legacy-secret-value'"));
+        let rc_text = fs::read_to_string(&fish_rc).unwrap();
+        assert!(rc_text.contains("secrets.fish"));
+        assert!(!rc_text.contains("secrets.env"));
     }
 }

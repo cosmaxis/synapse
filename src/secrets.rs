@@ -309,6 +309,17 @@ pub(crate) fn write_local_environment_at(
     Ok(path)
 }
 
+pub(crate) fn ensure_fish_environment_migrated_at(dir: &Path) -> io::Result<Option<PathBuf>> {
+    let env_path = dir.join(LOCAL_SECRETS_FILE);
+    let fish_path = local_fish_environment_path_for(dir);
+    if !env_path.exists() || fish_path.exists() {
+        return Ok(None);
+    }
+    let (_, fish_content) = render_merged_local_environment(dir, &BTreeMap::new())?;
+    write_private(&fish_path, fish_content.as_bytes())?;
+    Ok(Some(fish_path))
+}
+
 /// Parse the `export NAME='value'` records this module writes. Values may
 /// span physical lines (shell_quote permits newlines), so this scans the
 /// whole buffer rather than line-by-line. The file is machine-managed:
