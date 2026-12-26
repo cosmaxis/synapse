@@ -243,10 +243,10 @@ pub fn write_local_environment(values: &BTreeMap<String, String>) -> io::Result<
     write_local_environment_at(&crate::state::config_dir(), values)
 }
 
-pub(crate) fn write_local_environment_at(
+pub(crate) fn render_merged_local_environment(
     dir: &Path,
     values: &BTreeMap<String, String>,
-) -> io::Result<PathBuf> {
+) -> io::Result<(String, String)> {
     validate_values(values)?;
     // A relative fallback (.config under the CWD) would scatter decrypted
     // secrets wherever the command happens to run — refuse it outright.
@@ -292,7 +292,15 @@ pub(crate) fn write_local_environment_at(
         fish_content.push_str(&fish_quote(value));
         fish_content.push('\n');
     }
+    Ok((content, fish_content))
+}
 
+pub(crate) fn write_local_environment_at(
+    dir: &Path,
+    values: &BTreeMap<String, String>,
+) -> io::Result<PathBuf> {
+    let (content, fish_content) = render_merged_local_environment(dir, values)?;
+    let path = dir.join(LOCAL_SECRETS_FILE);
     write_private(&path, content.as_bytes())?;
     write_private(
         &local_fish_environment_path_for(dir),

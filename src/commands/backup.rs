@@ -356,6 +356,8 @@ pub struct CapturedPluginRef {
 pub struct CapturedProfile {
     pub name: String,
     pub relative_path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_relative_path: Option<PathBuf>,
     pub has_settings: bool,
     pub has_mcp: bool,
     pub has_plugins: bool,
@@ -1389,7 +1391,14 @@ fn build_capture_for_home(
             &mut reauth_set,
         )?;
     }
-    if let Ok(Some(ss_cfg)) = omp::load_skillshare_config_from(&skillshare_cfg_path, home) {
+    let skillshare_needed = selected_categories.contains(&BackupCategory::SkillsAgents)
+        || selected_categories.contains(&BackupCategory::Mcp);
+    let ss_cfg_opt = match omp::load_skillshare_config_from(&skillshare_cfg_path, home) {
+        Ok(cfg) => cfg,
+        Err(err) if skillshare_needed => return Err(invalid(err)),
+        Err(_) => None,
+    };
+    if let Some(ss_cfg) = ss_cfg_opt {
         let mut ss_paths: Vec<(PathBuf, BackupCategory)> = Vec::new();
         if let Some(p) = &ss_cfg.skills_source {
             ss_paths.push((p.clone(), BackupCategory::SkillsAgents));
@@ -1407,11 +1416,14 @@ fn build_capture_for_home(
             ss_paths.push((p.clone(), BackupCategory::SkillsAgents));
         }
         // Also capture any individual extra sources from config.yaml.
-        if let Ok(extra_list) = skillshare_sources(&skillshare_cfg_path, home) {
-            for p in extra_list {
-                if !ss_paths.iter().any(|(existing, _)| existing == &p) {
-                    ss_paths.push((p, BackupCategory::SkillsAgents));
-                }
+        let extra_list = match skillshare_sources(&skillshare_cfg_path, home) {
+            Ok(list) => list,
+            Err(err) if skillshare_needed => return Err(err),
+            Err(_) => Vec::new(),
+        };
+        for p in extra_list {
+            if !ss_paths.iter().any(|(existing, _)| existing == &p) {
+                ss_paths.push((p, BackupCategory::SkillsAgents));
             }
         }
         for (src, cat) in ss_paths {
@@ -1981,9 +1993,17 @@ fn inspect_profile(
     plugins.sort_by(|a, b| a.name.cmp(&b.name));
     plugins.dedup_by(|a, b| a.name == b.name);
 
+    let target_relative_path = profile
+        .path
+        .canonicalize()
+        .ok()
+        .and_then(|c| c.strip_prefix(home).ok().map(Path::to_path_buf))
+        .filter(|t| t != profile_rel);
+
     Ok(CapturedProfile {
         name: profile.name.clone(),
         relative_path: profile_rel.to_path_buf(),
+        target_relative_path,
         has_settings,
         has_mcp,
         has_plugins,
@@ -2248,6 +2268,38 @@ fn unique_namespaced_secret_var(
     }
 }
 
+fn is_braced_env_ref(segment: &str) -> bool {
+    let mut rest = segment;
+    while let Some(pos) = rest.find("${") {
+        let after = &rest[pos + 2..];
+        let Some(end) = after.find('}') else {
+            return false;
+        };
+        let inner = &after[..end];
+        let name = inner
+            .split_once(":-")
+            .or_else(|| inner.split_once('-'))
+            .map_or(inner, |(n, _)| n);
+        if secrets::valid_env_name(name) {
+            return true;
+        }
+        rest = &after[end + 1..];
+    }
+    false
+}
+
+fn is_supported_env_reference(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.starts_with('!') || is_braced_env_ref(trimmed) {
+        return true;
+    }
+    let token = trimmed.strip_prefix("Bearer ").unwrap_or(trimmed).trim();
+    if let Some(name) = token.strip_prefix('$') {
+        return secrets::valid_env_name(name);
+    }
+    false
+}
+
 fn externalize_literal_mcp_secrets(
     profile_name: &str,
     doc: &mut Value,
@@ -2266,7 +2318,7 @@ fn externalize_literal_mcp_secrets(
                 let Some(text) = val.as_str() else {
                     continue;
                 };
-                if text.is_empty() || text.contains('$') || !is_secret_like_key(key) {
+                if text.is_empty() || is_supported_env_reference(text) || !is_secret_like_key(key) {
                     continue;
                 }
                 let env_name =
@@ -2281,7 +2333,10 @@ fn externalize_literal_mcp_secrets(
                 let Some(text) = val.as_str() else {
                     continue;
                 };
-                if text.is_empty() || text.contains('$') || !is_secret_like_key(header) {
+                if text.is_empty()
+                    || is_supported_env_reference(text)
+                    || !is_secret_like_key(header)
+                {
                     continue;
                 }
                 let env_name = unique_namespaced_secret_var(
@@ -2292,7 +2347,7 @@ fn externalize_literal_mcp_secrets(
                     extracted,
                 );
                 if let Some(token) = text.strip_prefix("Bearer ") {
-                    if !token.is_empty() && !token.contains('$') {
+                    if !token.is_empty() && !is_supported_env_reference(token) {
                         extracted.insert(env_name.clone(), token.to_string());
                         *val = Value::String(format!("Bearer ${{{env_name}}}"));
                         changed = true;
@@ -2631,17 +2686,39 @@ fn walk_omp_tree(
                 }
                 continue;
             } else if ftype.is_symlink() {
-                // Symlinked profile directory: record link under OmpProfiles and classify its
-                // target contents individually via `walk_extra_omp_root` (`None` category).
-                if let Ok(target) = resolve_link_target(&path) {
-                    if target.starts_with(home) {
+                // Symlinked profile directory: record link (and any intermediate links inside HOME)
+                // under OmpProfiles, then classify its canonical target contents individually.
+                let scheduled = collect_intra_home_link_chain(
+                    &path,
+                    home,
+                    BackupCategory::OmpProfiles,
+                    selected_categories.contains(&BackupCategory::OmpProfiles),
+                    visited,
+                    planned,
+                    skipped_counts,
+                )?;
+                match scheduled {
+                    Some(target) => {
+                        if target.starts_with(home.join("Library/Keychains"))
+                            && selected_categories.contains(&BackupCategory::OmpProfiles)
+                        {
+                            return Err(invalid(format!(
+                                "link {} depends on Keychain files that are skipped by default",
+                                path.display()
+                            )));
+                        }
                         extra_symlink_targets.push((target, None));
-                    } else {
-                        non_migratable.insert(NonMigratableNotice {
-                            source_file: rel.clone(),
-                            path: target.display().to_string(),
-                            reason: "symlinked profile points outside HOME".to_string(),
-                        });
+                    }
+                    None => {
+                        if let Ok(target) = resolve_link_target(&path) {
+                            if !target.starts_with(home) {
+                                non_migratable.insert(NonMigratableNotice {
+                                    source_file: rel.clone(),
+                                    path: target.display().to_string(),
+                                    reason: "symlinked profile points outside HOME".to_string(),
+                                });
+                            }
+                        }
                     }
                 }
                 record_candidate_file(
@@ -2700,7 +2777,17 @@ fn walk_omp_tree(
                             path.display()
                         )));
                     }
-                    extra_symlink_targets.push((target, Some(category)));
+                    if let Some(canonical_target) = collect_intra_home_link_chain(
+                        &path,
+                        home,
+                        category,
+                        true,
+                        visited,
+                        planned,
+                        skipped_counts,
+                    )? {
+                        extra_symlink_targets.push((canonical_target, Some(category)));
+                    }
                 }
             }
         } else if !ftype.is_file() {
@@ -2987,6 +3074,90 @@ fn record_candidate_file(
         entry.0 += 1;
         entry.1 = entry.1.saturating_add(size);
     }
+}
+
+fn normalize_link_join(base: Option<&Path>, target: &Path) -> io::Result<PathBuf> {
+    let raw = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        base.ok_or_else(|| invalid("symlink has no parent"))?
+            .join(target)
+    };
+    let mut normalized = PathBuf::new();
+    for component in raw.components() {
+        match component {
+            Component::RootDir => normalized.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    return Err(invalid("symlink escapes root directory"));
+                }
+            }
+            Component::Normal(part) => normalized.push(part),
+            Component::Prefix(_) => return Err(invalid("unsupported path prefix in symlink")),
+        }
+    }
+    Ok(normalized)
+}
+
+fn collect_intra_home_link_chain(
+    start_link: &Path,
+    home: &Path,
+    category: BackupCategory,
+    include: bool,
+    visited: &mut BTreeMap<PathBuf, Option<(BackupCategory, u64)>>,
+    planned: &mut Vec<PlannedFile>,
+    skipped_counts: &mut BTreeMap<BackupCategory, (usize, u64)>,
+) -> io::Result<Option<PathBuf>> {
+    let mut current = normalize_link_join(None, start_link)?;
+    for _ in 0..40 {
+        let Ok(under_home) = current.strip_prefix(home) else {
+            return Ok(None);
+        };
+        let components: Vec<_> = under_home.components().collect();
+        let mut ancestor = home.to_path_buf();
+        let mut expanded = false;
+        for (idx, comp) in components.iter().enumerate() {
+            ancestor.push(comp.as_os_str());
+            let meta = match fs::symlink_metadata(&ancestor) {
+                Ok(m) => m,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(err) => return Err(err),
+            };
+            if meta.file_type().is_symlink() {
+                if ancestor != start_link {
+                    let rel = clean_relative_path(
+                        ancestor
+                            .strip_prefix(home)
+                            .map_err(|_| invalid("intermediate symlink outside HOME"))?,
+                    )?;
+                    record_candidate_file(
+                        rel,
+                        category,
+                        meta,
+                        true,
+                        None,
+                        include,
+                        visited,
+                        planned,
+                        skipped_counts,
+                    );
+                }
+                let target = fs::read_link(&ancestor)?;
+                let mut next = normalize_link_join(ancestor.parent(), &target)?;
+                for rest in &components[idx + 1..] {
+                    next.push(rest.as_os_str());
+                }
+                current = normalize_link_join(None, &next)?;
+                expanded = true;
+                break;
+            }
+        }
+        if !expanded {
+            return Ok(Some(current));
+        }
+    }
+    Err(invalid("too many symlinks in backup source"))
 }
 
 fn count_dir_files(dir: &Path) -> (usize, u64) {
@@ -3751,8 +3922,18 @@ fn validate_restore_profile_filter(
     Ok(Some(filter))
 }
 
-fn entry_profile_name(rel: &Path, omp_rel: &Path) -> Option<String> {
-    let under_omp = rel.strip_prefix(omp_rel).ok()?;
+fn entry_profile_name(rel: &Path, manifest: &ManifestV2) -> Option<String> {
+    for profile in &manifest.profiles {
+        if rel == profile.relative_path || rel.starts_with(&profile.relative_path) {
+            return Some(profile.name.clone());
+        }
+        if let Some(target_rel) = &profile.target_relative_path {
+            if rel == target_rel || rel.starts_with(target_rel) {
+                return Some(profile.name.clone());
+            }
+        }
+    }
+    let under_omp = rel.strip_prefix(&manifest.omp).ok()?;
     if let Ok(after_profiles) = under_omp.strip_prefix("profiles") {
         if let Some(Component::Normal(p)) = after_profiles.components().next() {
             return Some(p.to_string_lossy().into_owned());
@@ -3790,7 +3971,7 @@ fn entry_selected_for_restore(
         return false;
     }
     if let Some(filter) = profile_filter {
-        if let Some(pname) = entry_profile_name(&entry.relative, &manifest.omp) {
+        if let Some(pname) = entry_profile_name(&entry.relative, manifest) {
             if !filter.contains(&pname) {
                 return false;
             }
@@ -4010,76 +4191,9 @@ fn restore_v2_stream(
     }
     let _ = staged_active_marker;
 
-    // Atomically move staged files into target_home with full rollback on error.
-    let mut installed: Vec<(PathBuf, PathBuf)> = Vec::new();
-    let mut saved: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::new();
-    let move_result = (|| -> io::Result<()> {
-        for rel in &staged_relatives {
-            let target = target_home.join(rel);
-            let staged = stage.path().join(rel);
-            let rel_parent = rel.parent().unwrap_or(Path::new(""));
-            no_symlink_components(target_home, rel_parent)?;
-            let parent = target
-                .parent()
-                .ok_or_else(|| invalid("restore target has no parent"))?;
-            fs::create_dir_all(parent)?;
-            if path_exists(&target)? {
-                if !options.force {
-                    return Err(io::Error::new(
-                        io::ErrorKind::AlreadyExists,
-                        format!("{} appeared during restore", target.display()),
-                    ));
-                }
-                let directory = tempfile::Builder::new()
-                    .prefix(".synapse-before-")
-                    .tempdir_in(parent)?
-                    .keep();
-                let previous = directory.join(
-                    target
-                        .file_name()
-                        .ok_or_else(|| invalid("invalid restore target"))?,
-                );
-                if let Err(error) = rename_exclusive(&target, &previous) {
-                    let _ = fs::remove_dir(&directory);
-                    return Err(error);
-                }
-                saved.push((target.clone(), previous, directory));
-            }
-            rename_exclusive(&staged, &target)?;
-            installed.push((target, staged));
-        }
-        Ok(())
-    })();
-
-    if let Err(error) = move_result {
-        let mut rollback_errors = Vec::new();
-        for (target, staged) in installed.into_iter().rev() {
-            if let Err(rollback) = rename_exclusive(&target, &staged) {
-                rollback_errors.push(format!("{}: {rollback}", target.display()));
-            }
-        }
-        for (target, previous, directory) in saved.into_iter().rev() {
-            if let Err(rollback) = rename_exclusive(&previous, &target) {
-                rollback_errors.push(format!(
-                    "{}: {rollback}; previous files at {}",
-                    target.display(),
-                    previous.display()
-                ));
-            } else {
-                let _ = fs::remove_dir(directory);
-            }
-        }
-        if !rollback_errors.is_empty() {
-            return Err(io::Error::other(format!(
-                "restore failed: {error}; rollback failed: {}",
-                rollback_errors.join("; ")
-            )));
-        }
-        return Err(error);
-    }
-
-    // Restore non-secret layout overrides (with home rebasing) and, on explicit `--with-secrets`,
-    // encrypted MCP credentials into mode-0600 secrets.env + secrets.fish.
+    // Prepare and validate non-secret layout overrides and (when `--with-secrets`) encrypted MCP
+    // credentials BEFORE touching any target file on disk so malformed existing `secrets.env`
+    // fails cleanly and env writes participate in the same atomic rollback transaction.
     let mut env_to_write: BTreeMap<String, String> = BTreeMap::new();
     let restore_layout = selected_categories.iter().any(|c| {
         matches!(
@@ -4138,13 +4252,131 @@ fn restore_v2_stream(
             });
         }
     }
+
+    let mut env_stage_dirs: Vec<tempfile::TempDir> = Vec::new();
+    let mut env_backup_dirs: Vec<tempfile::TempDir> = Vec::new();
+    // Each entry: (destination_path, staged_path, backup_path)
+    let mut staged_env_ops: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::new();
     if !env_to_write.is_empty() {
-        secrets::write_local_environment_at(target_config, &env_to_write)?;
+        let mut env_dirs = vec![target_config.to_path_buf()];
         let default_synapse = target_home.join(".config/synapse");
         if default_synapse != target_config {
-            secrets::write_local_environment_at(&default_synapse, &env_to_write)?;
+            env_dirs.push(default_synapse);
+        }
+        for env_dir in env_dirs {
+            let (env_text, fish_text) =
+                secrets::render_merged_local_environment(&env_dir, &env_to_write)?;
+            fs::create_dir_all(&env_dir)?;
+            let env_stage = tempfile::Builder::new()
+                .prefix(".synapse-env-stage-")
+                .tempdir_in(&env_dir)?;
+            let env_backup = tempfile::Builder::new()
+                .prefix(".synapse-env-prev-")
+                .tempdir_in(&env_dir)?;
+            for (file_name, text) in [("secrets.env", env_text), ("secrets.fish", fish_text)] {
+                let staged_file = env_stage.path().join(file_name);
+                fs::write(&staged_file, text.as_bytes())?;
+                fs::set_permissions(&staged_file, fs::Permissions::from_mode(0o600))?;
+                let dest_file = env_dir.join(file_name);
+                let prev_file = env_backup.path().join(file_name);
+                staged_env_ops.push((dest_file, staged_file, prev_file));
+            }
+            env_stage_dirs.push(env_stage);
+            env_backup_dirs.push(env_backup);
         }
     }
+
+    // Atomically move staged files (and staged env files) into target_home with full rollback on error.
+    let mut installed: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut saved: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::new();
+    let mut installed_env: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut saved_env: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let move_result = (|| -> io::Result<()> {
+        for rel in &staged_relatives {
+            let target = target_home.join(rel);
+            let staged = stage.path().join(rel);
+            let rel_parent = rel.parent().unwrap_or(Path::new(""));
+            no_symlink_components(target_home, rel_parent)?;
+            let parent = target
+                .parent()
+                .ok_or_else(|| invalid("restore target has no parent"))?;
+            fs::create_dir_all(parent)?;
+            if path_exists(&target)? {
+                if !options.force {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        format!("{} appeared during restore", target.display()),
+                    ));
+                }
+                let directory = tempfile::Builder::new()
+                    .prefix(".synapse-before-")
+                    .tempdir_in(parent)?
+                    .keep();
+                let previous = directory.join(
+                    target
+                        .file_name()
+                        .ok_or_else(|| invalid("invalid restore target"))?,
+                );
+                if let Err(error) = rename_exclusive(&target, &previous) {
+                    let _ = fs::remove_dir(&directory);
+                    return Err(error);
+                }
+                saved.push((target.clone(), previous, directory));
+            }
+            rename_exclusive(&staged, &target)?;
+            installed.push((target, staged));
+        }
+        for (dest, staged, prev) in &staged_env_ops {
+            if path_exists(dest)? {
+                rename_exclusive(dest, prev)?;
+                saved_env.push((dest.clone(), prev.clone()));
+            }
+            rename_exclusive(staged, dest)?;
+            installed_env.push((dest.clone(), staged.clone()));
+        }
+        Ok(())
+    })();
+
+    if let Err(error) = move_result {
+        let mut rollback_errors = Vec::new();
+        for (target, staged) in installed_env.into_iter().rev() {
+            if let Err(rollback) = rename_exclusive(&target, &staged) {
+                rollback_errors.push(format!("{}: {rollback}", target.display()));
+            }
+        }
+        for (target, previous) in saved_env.into_iter().rev() {
+            if let Err(rollback) = rename_exclusive(&previous, &target) {
+                rollback_errors.push(format!("{}: {rollback}", target.display()));
+            }
+        }
+        for (target, staged) in installed.into_iter().rev() {
+            if let Err(rollback) = rename_exclusive(&target, &staged) {
+                rollback_errors.push(format!("{}: {rollback}", target.display()));
+            }
+        }
+        for (target, previous, directory) in saved.into_iter().rev() {
+            if let Err(rollback) = rename_exclusive(&previous, &target) {
+                rollback_errors.push(format!(
+                    "{}: {rollback}; previous files at {}",
+                    target.display(),
+                    previous.display()
+                ));
+            } else {
+                let _ = fs::remove_dir(directory);
+            }
+        }
+        drop(env_stage_dirs);
+        drop(env_backup_dirs);
+        if !rollback_errors.is_empty() {
+            return Err(io::Error::other(format!(
+                "restore failed: {error}; rollback failed: {}",
+                rollback_errors.join("; ")
+            )));
+        }
+        return Err(error);
+    }
+    drop(env_stage_dirs);
+    drop(env_backup_dirs);
     if skipped_keychain {
         reauth_set.insert(ReauthItem {
             kind: "os-keychain".to_string(),
@@ -8172,5 +8404,285 @@ mod tests {
         assert!(env_text.contains("secret-alpha"));
         assert!(env_text.contains("secret-beta"));
         assert!(env_text.contains("secret-gamma"));
+    }
+
+    #[test]
+    fn literal_dollar_signs_in_mcp_credentials_are_externalized_while_env_refs_are_kept() {
+        let _lock = crate::test_utils::XDG_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _snap =
+            EnvSnapshot::capture(&["SYNAPSE_SKILLSHARE_CONFIG", "OMP_PROFILE", "PI_PROFILE"]);
+        env::remove_var("SYNAPSE_SKILLSHARE_CONFIG");
+        env::remove_var("OMP_PROFILE");
+        env::remove_var("PI_PROFILE");
+
+        assert!(is_supported_env_reference("${API_KEY}"));
+        assert!(is_supported_env_reference("Bearer ${API_TOKEN}"));
+        assert!(is_supported_env_reference("$API_KEY"));
+        assert!(is_supported_env_reference("Bearer $API_TOKEN"));
+        assert!(is_supported_env_reference("!printenv API_KEY"));
+        assert!(!is_supported_env_reference("key$123"));
+        assert!(!is_supported_env_reference("Bearer tok$456"));
+        assert!(!is_supported_env_reference("p@ss$word"));
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        fs::create_dir_all(home.join(".omp/agent")).unwrap();
+        fs::write(
+            home.join(".omp/agent/mcp.json"),
+            r#"{"mcpServers":{"srv":{"command":"npx","env":{"API_KEY":"key$123"},"headers":{"Authorization":"Bearer tok$456"}}}}"#,
+        )
+        .unwrap();
+        let home = home.canonicalize().unwrap();
+
+        let backup = dir.path().join("dollar-secret.age");
+        let built = build_capture_for_home(
+            &home,
+            &home.join(".config/synapse"),
+            &BTreeMap::new(),
+            &CaptureOptions {
+                output: Some(backup.clone()),
+                with_secrets: false,
+                ..CaptureOptions::default()
+            },
+        )
+        .unwrap();
+
+        assert!(built.manifest.mcp_secrets.is_empty());
+        assert_eq!(built.plan.reauth_items_if_omitted.len(), 2);
+
+        capture_v2_to(&backup, &built, passphrase()).unwrap();
+        let mut reader = open_backup(File::open(&backup).unwrap(), passphrase(), false).unwrap();
+        let _ = read_any_manifest(&mut reader).unwrap();
+        let mut raw = Vec::new();
+        reader.read_to_end(&mut raw).unwrap();
+        assert!(!raw.windows(b"key$123".len()).any(|w| w == b"key$123"));
+        assert!(!raw.windows(b"tok$456".len()).any(|w| w == b"tok$456"));
+    }
+
+    #[test]
+    fn intermediate_links_in_intra_home_chain_are_captured_and_restored() {
+        let _lock = crate::test_utils::XDG_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _snap =
+            EnvSnapshot::capture(&["SYNAPSE_SKILLSHARE_CONFIG", "OMP_PROFILE", "PI_PROFILE"]);
+        env::remove_var("SYNAPSE_SKILLSHARE_CONFIG");
+        env::remove_var("OMP_PROFILE");
+        env::remove_var("PI_PROFILE");
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path().join("alice");
+        fs::create_dir_all(home.join(".omp")).unwrap();
+        fs::create_dir_all(home.join("links")).unwrap();
+        fs::create_dir_all(home.join("real-skills/my-skill")).unwrap();
+        fs::write(home.join("real-skills/my-skill/SKILL.md"), "# Skill\n").unwrap();
+        symlink(home.join("real-skills"), home.join("links/skills")).unwrap();
+        symlink(home.join("links/skills"), home.join(".omp/skills")).unwrap();
+        let home = home.canonicalize().unwrap();
+
+        let backup = dir.path().join("link-chain.age");
+        let built = build_capture_for_home(
+            &home,
+            &home.join(".config/synapse"),
+            &BTreeMap::new(),
+            &CaptureOptions {
+                output: Some(backup.clone()),
+                ..CaptureOptions::default()
+            },
+        )
+        .unwrap();
+
+        let paths: HashSet<PathBuf> = built
+            .manifest
+            .entries
+            .iter()
+            .map(|e| e.relative.clone())
+            .collect();
+        assert!(paths.contains(Path::new(".omp/skills")));
+        assert!(paths.contains(Path::new("links/skills")));
+        assert!(paths.contains(Path::new("real-skills/my-skill/SKILL.md")));
+
+        capture_v2_to(&backup, &built, passphrase()).unwrap();
+        let target_home = dir.path().join("bob");
+        fs::create_dir_all(&target_home).unwrap();
+        let target_home = target_home.canonicalize().unwrap();
+        restore_any_from(
+            &backup,
+            &target_home,
+            &target_home.join(".config/synapse"),
+            passphrase(),
+            &RestoreOptions {
+                trust: true,
+                confirm_stopped: true,
+                ..RestoreOptions::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            fs::read_to_string(target_home.join(".omp/skills/my-skill/SKILL.md")).unwrap(),
+            "# Skill\n"
+        );
+    }
+
+    #[test]
+    fn profile_filter_excludes_symlinked_profile_canonical_target_entries() {
+        let _lock = crate::test_utils::XDG_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _snap =
+            EnvSnapshot::capture(&["SYNAPSE_SKILLSHARE_CONFIG", "OMP_PROFILE", "PI_PROFILE"]);
+        env::remove_var("SYNAPSE_SKILLSHARE_CONFIG");
+        env::remove_var("OMP_PROFILE");
+        env::remove_var("PI_PROFILE");
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path().join("src");
+        let ext_work = home.join("external-profiles/work");
+        fs::create_dir_all(home.join(".omp/agent")).unwrap();
+        fs::create_dir_all(home.join(".omp/profiles")).unwrap();
+        fs::create_dir_all(ext_work.join("agent")).unwrap();
+        fs::write(home.join(".omp/agent/config.yml"), "model: default\n").unwrap();
+        fs::write(ext_work.join("agent/config.yml"), "model: work\n").unwrap();
+        symlink(&ext_work, home.join(".omp/profiles/work")).unwrap();
+        let home = home.canonicalize().unwrap();
+
+        let backup = dir.path().join("multi-profile.age");
+        let built = build_capture_for_home(
+            &home,
+            &home.join(".config/synapse"),
+            &BTreeMap::new(),
+            &CaptureOptions {
+                output: Some(backup.clone()),
+                ..CaptureOptions::default()
+            },
+        )
+        .unwrap();
+        capture_v2_to(&backup, &built, passphrase()).unwrap();
+
+        let target_home = dir.path().join("dst");
+        fs::create_dir_all(&target_home).unwrap();
+        let target_home = target_home.canonicalize().unwrap();
+        restore_any_from(
+            &backup,
+            &target_home,
+            &target_home.join(".config/synapse"),
+            passphrase(),
+            &RestoreOptions {
+                profiles: vec!["default".to_string()],
+                trust: true,
+                confirm_stopped: true,
+                ..RestoreOptions::default()
+            },
+        )
+        .unwrap();
+
+        assert!(target_home.join(".omp/agent/config.yml").is_file());
+        assert!(!target_home.join(".omp/profiles/work").exists());
+        assert!(!target_home
+            .join("external-profiles/work/agent/config.yml")
+            .exists());
+    }
+
+    #[test]
+    fn malformed_existing_secrets_env_aborts_before_modifying_target_files() {
+        let _lock = crate::test_utils::XDG_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _snap = EnvSnapshot::capture(&[
+            "DEMO_API_TOKEN",
+            "SYNAPSE_SKILLSHARE_CONFIG",
+            "OMP_PROFILE",
+            "PI_PROFILE",
+        ]);
+        env::set_var("DEMO_API_TOKEN", "demo-secret-val-123");
+        env::remove_var("SYNAPSE_SKILLSHARE_CONFIG");
+        env::remove_var("OMP_PROFILE");
+        env::remove_var("PI_PROFILE");
+
+        let (dir, source_home) = rich_v2_fixture();
+        let backup = dir.path().join("tx-test.age");
+        let built = build_capture_for_home(
+            &source_home,
+            &source_home.join(".config/synapse"),
+            &BTreeMap::new(),
+            &CaptureOptions {
+                output: Some(backup.clone()),
+                with_secrets: true,
+                ..CaptureOptions::default()
+            },
+        )
+        .unwrap();
+        capture_v2_to(&backup, &built, passphrase()).unwrap();
+
+        let target_home = dir.path().join("dst");
+        let target_config = target_home.join(".config/synapse");
+        fs::create_dir_all(target_home.join(".omp/agent")).unwrap();
+        fs::create_dir_all(&target_config).unwrap();
+        let target_home = target_home.canonicalize().unwrap();
+        let target_config = target_home.join(".config/synapse");
+
+        let original_mcp = r#"{"mcpServers":{"existing":{"command":"keep"}}}"#;
+        fs::write(target_home.join(".omp/agent/mcp.json"), original_mcp).unwrap();
+        fs::write(target_config.join("secrets.env"), "UNCLOSED='oops\n").unwrap();
+
+        let err = restore_any_from(
+            &backup,
+            &target_home,
+            &target_config,
+            passphrase(),
+            &RestoreOptions {
+                with_secrets: true,
+                trust: true,
+                force: true,
+                confirm_stopped: true,
+                ..RestoreOptions::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        // Existing mcp.json MUST remain untouched!
+        assert_eq!(
+            fs::read_to_string(target_home.join(".omp/agent/mcp.json")).unwrap(),
+            original_mcp
+        );
+    }
+
+    #[test]
+    fn invalid_skillshare_config_fails_capture_when_skills_agents_selected() {
+        let _lock = crate::test_utils::XDG_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _snap =
+            EnvSnapshot::capture(&["SYNAPSE_SKILLSHARE_CONFIG", "OMP_PROFILE", "PI_PROFILE"]);
+        env::remove_var("SYNAPSE_SKILLSHARE_CONFIG");
+        env::remove_var("OMP_PROFILE");
+        env::remove_var("PI_PROFILE");
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        fs::create_dir_all(home.join(".omp")).unwrap();
+        fs::create_dir_all(home.join(".config/skillshare")).unwrap();
+        fs::write(
+            home.join(".config/skillshare/config.yaml"),
+            "not: [valid: yaml",
+        )
+        .unwrap();
+        let home = home.canonicalize().unwrap();
+
+        let err = build_capture_for_home(
+            &home,
+            &home.join(".config/synapse"),
+            &BTreeMap::new(),
+            &CaptureOptions {
+                output: Some(dir.path().join("bad-ss.age")),
+                ..CaptureOptions::default()
+            },
+        )
+        .err()
+        .expect("invalid skillshare config.yaml must fail capture");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }
