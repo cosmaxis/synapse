@@ -60,7 +60,7 @@ jobs:
     name: build ${{ matrix.target }}
     timeout-minutes: 30
     needs: version
-    runs-on: ${{ fromJSON(matrix.runs_on) }}
+    runs-on: ${{ matrix.runs_on }}
     strategy:
       fail-fast: false
       matrix:

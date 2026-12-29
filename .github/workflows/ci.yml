@@ -65,7 +65,7 @@ jobs:
   test:
     name: test ${{ matrix.name }}
     timeout-minutes: 25
-    runs-on: ${{ fromJSON(matrix.runs_on) }}
+    runs-on: ${{ matrix.runs_on }}
     strategy:
       fail-fast: false
       matrix:
@@ -121,7 +121,7 @@ jobs:
   shell-integration:
     name: shell ${{ matrix.name }}
     timeout-minutes: 20
-    runs-on: ${{ fromJSON(matrix.runs_on) }}
+    runs-on: ${{ matrix.runs_on }}
     strategy:
       fail-fast: false
       matrix:
@@ -180,7 +180,7 @@ jobs:
   nix-flake:
     name: nix ${{ matrix.nix_system }}
     timeout-minutes: 30
-    runs-on: ${{ fromJSON(matrix.runs_on) }}
+    runs-on: ${{ matrix.runs_on }}
     strategy:
       fail-fast: false
       matrix:
@@ -330,7 +330,7 @@ jobs:
   lifecycle:
     name: lifecycle ${{ matrix.nix_system }}
     timeout-minutes: 30
-    runs-on: ${{ fromJSON(matrix.runs_on) }}
+    runs-on: ${{ matrix.runs_on }}
     needs: nix-flake
     strategy:
       fail-fast: false
