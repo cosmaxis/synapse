@@ -20,13 +20,7 @@ jobs:
   lint:
     name: lint (clippy & fmt)
     timeout-minutes: 15
-    runs-on:
-      group: Default
-      labels:
-        - self-hosted
-        - Linux
-        - ARM64
-        - mac-server
+    runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
 
@@ -80,12 +74,12 @@ jobs:
             os: macos-15
             runner: macOS
             arch: aarch64
-            runs_on: '{"group":"Default","labels":["self-hosted","macOS","ARM64","mac-server"]}'
+            runs_on: 'macos-26'
           - name: linux-aarch64
             os: ubuntu-22.04-arm
             runner: Linux
             arch: aarch64
-            runs_on: '{"group":"Default","labels":["self-hosted","Linux","ARM64","mac-server"]}'
+            runs_on: 'ubuntu-24.04-arm'
     steps:
       - uses: actions/checkout@v4
 
@@ -135,11 +129,11 @@ jobs:
           - name: macos-arm
             os: macos-15
             runner: macOS
-            runs_on: '{"group":"Default","labels":["self-hosted","macOS","ARM64","mac-server"]}'
+            runs_on: 'macos-26'
           - name: linux-aarch64
             os: ubuntu-22.04-arm
             runner: Linux
-            runs_on: '{"group":"Default","labels":["self-hosted","Linux","ARM64","mac-server"]}'
+            runs_on: 'ubuntu-24.04-arm'
     steps:
       - uses: actions/checkout@v4
       - name: isolate Rust toolchain
@@ -194,11 +188,11 @@ jobs:
           - os: macos-15
             nix_system: aarch64-darwin
             runner: macOS
-            runs_on: '{"group":"Default","labels":["self-hosted","macOS","ARM64","mac-server"]}'
+            runs_on: 'macos-26'
           - os: ubuntu-22.04-arm
             nix_system: aarch64-linux
             runner: Linux
-            runs_on: '{"group":"Default","labels":["self-hosted","Linux","ARM64","mac-server"]}'
+            runs_on: 'ubuntu-24.04-arm'
     steps:
       - uses: actions/checkout@v4
 
@@ -345,11 +339,11 @@ jobs:
           - os: macos-15
             nix_system: aarch64-darwin
             runner: macOS
-            runs_on: '{"group":"Default","labels":["self-hosted","macOS","ARM64","mac-server"]}'
+            runs_on: 'macos-26'
           - os: ubuntu-22.04-arm
             nix_system: aarch64-linux
             runner: Linux
-            runs_on: '{"group":"Default","labels":["self-hosted","Linux","ARM64","mac-server"]}'
+            runs_on: 'ubuntu-24.04-arm'
     steps:
       - uses: actions/checkout@v4
       - name: isolate Rust toolchain
@@ -514,13 +508,7 @@ jobs:
   coverage:
     name: coverage (>=75%)
     timeout-minutes: 25
-    runs-on:
-      group: Default
-      labels:
-        - self-hosted
-        - Linux
-        - ARM64
-        - mac-server
+    runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
       - name: isolate Rust toolchain
@@ -556,13 +544,7 @@ jobs:
   installer:
     name: installer script
     timeout-minutes: 15
-    runs-on:
-      group: Default
-      labels:
-        - self-hosted
-        - Linux
-        - ARM64
-        - mac-server
+    runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
 
@@ -598,13 +580,7 @@ jobs:
     timeout-minutes: 5
     if: always()
     needs: [lint, test, shell-integration, nix-flake, lifecycle, coverage, installer]
-    runs-on:
-      group: Default
-      labels:
-        - self-hosted
-        - Linux
-        - ARM64
-        - mac-server
+    runs-on: ubuntu-24.04-arm
     steps:
       - name: verify every job succeeded
         run: |

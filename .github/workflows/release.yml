@@ -24,13 +24,7 @@ jobs:
   version:
     name: version gate
     timeout-minutes: 10
-    runs-on:
-      group: Default
-      labels:
-        - self-hosted
-        - Linux
-        - ARM64
-        - mac-server
+    runs-on: ubuntu-24.04-arm
     outputs:
       version: ${{ steps.v.outputs.version }}
     steps:
@@ -74,11 +68,11 @@ jobs:
           - os: macos-15
             target: aarch64-apple-darwin
             runner: macOS
-            runs_on: '{"group":"Default","labels":["self-hosted","macOS","ARM64","mac-server"]}'
+            runs_on: 'macos-26'
           - os: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
             runner: Linux
-            runs_on: '{"group":"Default","labels":["self-hosted","Linux","ARM64","mac-server"]}'
+            runs_on: 'ubuntu-24.04-arm'
     steps:
       - uses: actions/checkout@v4
 
@@ -133,13 +127,7 @@ jobs:
     name: publish release
     timeout-minutes: 15
     needs: [version, build]
-    runs-on:
-      group: Default
-      labels:
-        - self-hosted
-        - Linux
-        - ARM64
-        - mac-server
+    runs-on: ubuntu-24.04-arm
     permissions:
       contents: write
     steps:
