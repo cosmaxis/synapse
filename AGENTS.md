@@ -103,7 +103,7 @@ ci/
   worker-check.mjs     worker routing + install.sh parity checks
   check-nix-version.sh runner Nix satisfies the same floor synapse enforces
   scheduler-env.sh     minimal scheduler env & cleanup harness
-  setup-rust.sh        self-hosted Rust bootstrap
+  setup-rust.sh        standalone Rust bootstrap
 tests/lock_contention.rs  cross-process lock behaviour
 ```
 
@@ -253,7 +253,7 @@ code, it is decoration — delete it.
 ## CI
 
 `.github/workflows/ci.yml` owns the single required `CI passed` check. All
-jobs run on the self-hosted ARM64 fleet; x86_64 support was dropped, so every
+jobs run on GitHub-hosted ARM64 runners; x86_64 support was dropped, so every
 matrix carries only the two native aarch64 legs (macOS + Linux).
 
 | Job | Covers |
@@ -268,11 +268,10 @@ matrix carries only the two native aarch64 legs (macOS + Linux).
 
 `.github/workflows/release.yml` triggers on `v*` tags. `version` gate fails the
 build if the tag disagrees with `Cargo.toml` — a mismatched tag would publish
-assets the installer cannot resolve. Both build legs run natively on the
-self-hosted ARM64 fleet (`mac-server` labels): `aarch64-apple-darwin` on the
-macOS fleet, `aarch64-unknown-linux-gnu` on the Linux fleet. x86_64 support
-was dropped after `v1.2.14`. GitHub-hosted runners are deliberately unused:
-the hosted pool starved every release ~8h until auto-cancel. Then collect,
+assets the installer cannot resolve. Both build legs run natively on
+GitHub-hosted ARM64 runners: `aarch64-apple-darwin` on macOS and
+`aarch64-unknown-linux-gnu` on Linux. x86_64 support was dropped after
+`v1.2.14`. Then collect,
 checksum (expects exactly 2 tarballs), and publish. `contents: write` is
 scoped to the release job only; release notes evaluate `.#herdr.version` via
 Nix and read `nix/omp.nix` / `nix/skillshare.nix`.
@@ -281,14 +280,12 @@ Nix and read `nix/omp.nix` / `nix/skillshare.nix`.
 
 ## Release status
 
-**v1.2.14 is the current release** (tagged 2026-11-23): first fully
-self-hosted release — all four assets built on the fleet (x86_64 legs
-cross-compiled), published with checksums. It is also the last release with
-x86_64 assets; x86_64 support was dropped afterwards. Earlier tags ≤ v1.2.13
-never published (hosted-runner starvation); the `v1.2.13` tag remains on the
-remote with no release. `1.3.0` (`backup` v2 essentials/preview/cross-home
-restore and `stack` hardening) remains unreleased on `master` until tagged and
-verified through CI/release.
+**v1.2.14 is the current release** (tagged 2026-11-23), published with
+checksums. It is also the last release with x86_64 assets; x86_64 support was
+dropped afterwards. Earlier tags ≤ v1.2.13 never published; the `v1.2.13` tag
+remains on the remote with no release. `1.3.0` (`backup` v2
+essentials/preview/cross-home restore and `stack` hardening) remains
+unreleased on `master` until tagged and verified through CI/release.
 
 ---
 

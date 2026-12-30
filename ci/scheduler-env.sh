@@ -276,7 +276,7 @@ else
     done
 
     # Restore whatever was there before, or remove what this run created so
-    # persistent self-hosted runners do not accumulate leaked config state.
+    # jobs do not accumulate leaked config state.
     if [ -n "$STASH" ]; then
         mkdir -p "$(dirname "$EXPECTED_YAML")"
         cp "$STASH" "$EXPECTED_YAML"

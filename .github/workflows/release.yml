@@ -53,9 +53,8 @@ jobs:
 
   # ── Per-target build ───────────────────────────────────────────────────────
   #
-  # x86_64 support was dropped; both legs build natively on the self-hosted
-  # ARM64 fleet. GitHub-hosted runners are deliberately unused: the hosted
-  # pool starved every release for ~8h until GitHub auto-cancelled the jobs.
+  # x86_64 support was dropped; both legs build natively on standard
+  # GitHub-hosted ARM64 runners.
   build:
     name: build ${{ matrix.target }}
     timeout-minutes: 30
