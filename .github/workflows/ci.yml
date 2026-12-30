@@ -59,9 +59,8 @@ jobs:
 
   # ── Rust build + tests across every supported platform ────────────────────
   #
-  # x86_64 support was dropped: all legs run native on the self-hosted ARM64
-  # fleet. GitHub-hosted runners are deliberately unused — the hosted pool
-  # starved every CI run for ~8h until auto-cancel.
+  # x86_64 support was dropped: all legs run natively on standard GitHub-hosted
+  # ARM64 runners (macOS + Linux).
   test:
     name: test ${{ matrix.name }}
     timeout-minutes: 25
@@ -156,7 +155,7 @@ jobs:
             sudo apt-get update -qq
             sudo apt-get install -y -qq zsh fish
           else
-            # macOS fleet runners have no brew or nix; fish is only tested on
+            # macOS runners have no brew or nix; fish is only tested on
             # Linux where apt provides it. zsh ships with macOS.
             true
           fi
@@ -196,9 +195,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # Reuse a healthy Nix >= 2.24 installation on persistent self-hosted
-      # runners instead of re-running install-nix-action, which fails on macOS
-      # APFS volumes with `chown: /nix: Read-only file system`.
+      # Reuse a healthy Nix >= 2.24 installation if the image already provides
+      # one instead of re-running install-nix-action.
       - name: check pre-existing Nix
         id: check-nix
         shell: bash
@@ -248,9 +246,8 @@ jobs:
           echo "Pre-existing Nix not ready; will install via install-nix-action"
           echo "nix_ready=false" >> "$GITHUB_OUTPUT"
 
-      # Self-hosted runners accumulate state across runs; a leftover
-      # .backup-before-nix file or a stale /etc/fstab entry makes the nix
-      # installer abort before it can do anything useful.
+      # A leftover .backup-before-nix file or stale /etc/fstab entry makes the
+      # nix installer abort before it can do anything useful.
       - name: clear stale nix installer state
         if: steps.check-nix.outputs.nix_ready != 'true'
         run: |
@@ -355,9 +352,8 @@ jobs:
           cache-bin: false
           key: lifecycle-${{ matrix.nix_system }}
 
-      # Reuse a healthy Nix >= 2.24 installation on persistent self-hosted
-      # runners instead of re-running install-nix-action, which fails on macOS
-      # APFS volumes with `chown: /nix: Read-only file system`.
+      # Reuse a healthy Nix >= 2.24 installation if the image already provides
+      # one instead of re-running install-nix-action.
       - name: check pre-existing Nix
         id: check-nix
         shell: bash
@@ -407,8 +403,8 @@ jobs:
           echo "Pre-existing Nix not ready; will install via install-nix-action"
           echo "nix_ready=false" >> "$GITHUB_OUTPUT"
 
-      # Same as nix-flake: on a self-hosted runner that job has just installed
-      # Nix, and its /etc/*.backup-before-nix files make this install abort.
+      # Same as nix-flake: a job that just installed Nix can leave
+      # /etc/*.backup-before-nix files that make this install abort.
       # The trailing slash matters: /etc is a symlink on macOS and BSD find
       # does not descend into a symlinked start path.
       - name: clear stale nix installer state

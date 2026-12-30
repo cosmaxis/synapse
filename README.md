@@ -338,7 +338,7 @@ nix build .#harness       # build every managed package
 nix develop               # dev shell with the full toolchain
 ```
 
-CI runs tests, clippy, shell integration, and flake builds on self-hosted macOS and Linux
+CI runs tests, clippy, shell integration, and flake builds on GitHub-hosted macOS and Linux
 ARM64 runners on every pull request.
 
 ## License
