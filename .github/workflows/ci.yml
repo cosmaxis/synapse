@@ -163,7 +163,7 @@ jobs:
   relay-test-macos:
     name: relay test macos-arm-aarch64
     needs: [test-macos]
-    if: ${{ !cancelled() && needs.test-macos.result == 'cancelled' }}
+    if: ${{ !cancelled() && (needs.test-macos.result == 'cancelled' || needs.test-macos.result == 'abandoned') }}
     uses: relayrunner/actions/.github/workflows/relay.yml@7b67179434ccf65574f051237122c7b8b90fd4c7 # v1
     with:
       os: macos
@@ -173,7 +173,7 @@ jobs:
   test-macos-relay:
     name: test macos-arm-aarch64 (RelayRunner)
     needs: [test-macos, relay-test-macos]
-    if: ${{ !cancelled() && needs.test-macos.result == 'cancelled' }}
+    if: ${{ !cancelled() && (needs.test-macos.result == 'cancelled' || needs.test-macos.result == 'abandoned') }}
     runs-on: ${{ needs.relay-test-macos.outputs.runner }}
     timeout-minutes: 25
     steps:
@@ -318,7 +318,7 @@ jobs:
   relay-shell-integration-macos:
     name: relay shell macos-arm
     needs: [shell-integration-macos]
-    if: ${{ !cancelled() && needs.shell-integration-macos.result == 'cancelled' }}
+    if: ${{ !cancelled() && (needs.shell-integration-macos.result == 'cancelled' || needs.shell-integration-macos.result == 'abandoned') }}
     uses: relayrunner/actions/.github/workflows/relay.yml@7b67179434ccf65574f051237122c7b8b90fd4c7 # v1
     with:
       os: macos
@@ -328,7 +328,7 @@ jobs:
   shell-integration-macos-relay:
     name: shell macos-arm (RelayRunner)
     needs: [shell-integration-macos, relay-shell-integration-macos]
-    if: ${{ !cancelled() && needs.shell-integration-macos.result == 'cancelled' }}
+    if: ${{ !cancelled() && (needs.shell-integration-macos.result == 'cancelled' || needs.shell-integration-macos.result == 'abandoned') }}
     runs-on: ${{ needs.relay-shell-integration-macos.outputs.runner }}
     timeout-minutes: 20
     steps:
@@ -656,7 +656,7 @@ jobs:
   relay-nix-flake-macos:
     name: relay nix aarch64-darwin
     needs: [nix-flake-macos]
-    if: ${{ !cancelled() && needs.nix-flake-macos.result == 'cancelled' }}
+    if: ${{ !cancelled() && (needs.nix-flake-macos.result == 'cancelled' || needs.nix-flake-macos.result == 'abandoned') }}
     uses: relayrunner/actions/.github/workflows/relay.yml@7b67179434ccf65574f051237122c7b8b90fd4c7 # v1
     with:
       os: macos
@@ -666,7 +666,7 @@ jobs:
   nix-flake-macos-relay:
     name: nix aarch64-darwin (RelayRunner)
     needs: [nix-flake-macos, relay-nix-flake-macos]
-    if: ${{ !cancelled() && needs.nix-flake-macos.result == 'cancelled' }}
+    if: ${{ !cancelled() && (needs.nix-flake-macos.result == 'cancelled' || needs.nix-flake-macos.result == 'abandoned') }}
     runs-on: ${{ needs.relay-nix-flake-macos.outputs.runner }}
     timeout-minutes: 30
     steps:
@@ -1145,7 +1145,7 @@ jobs:
   relay-lifecycle-macos:
     name: relay lifecycle aarch64-darwin
     needs: [lifecycle-macos, nix-flake-macos, nix-flake-macos-relay]
-    if: ${{ !cancelled() && needs.lifecycle-macos.result == 'cancelled' }}
+    if: ${{ !cancelled() && (needs.lifecycle-macos.result == 'cancelled' || needs.lifecycle-macos.result == 'abandoned') }}
     uses: relayrunner/actions/.github/workflows/relay.yml@7b67179434ccf65574f051237122c7b8b90fd4c7 # v1
     with:
       os: macos
@@ -1155,7 +1155,7 @@ jobs:
   lifecycle-macos-relay:
     name: lifecycle aarch64-darwin (RelayRunner)
     needs: [lifecycle-macos, relay-lifecycle-macos]
-    if: ${{ !cancelled() && needs.lifecycle-macos.result == 'cancelled' }}
+    if: ${{ !cancelled() && (needs.lifecycle-macos.result == 'cancelled' || needs.lifecycle-macos.result == 'abandoned') }}
     runs-on: ${{ needs.relay-lifecycle-macos.outputs.runner }}
     timeout-minutes: 30
     steps:
@@ -1421,7 +1421,9 @@ jobs:
             echo "leg $1: hosted=$2 fallback=$3"
             case "$2" in
               success) ;;
-              cancelled) [ "$3" = "success" ] || { echo "::error::$1 was cancelled and its RelayRunner fallback did not succeed"; fail=1; } ;;
+              # GitHub reports 'abandoned' when a hosted runner was never acquired (macOS capacity),
+              # and 'cancelled' for an explicit cancel. Both must be covered by a successful fallback.
+              cancelled|abandoned) [ "$3" = "success" ] || { echo "::error::$1 was $2 and its RelayRunner fallback did not succeed"; fail=1; } ;;
               *) echo "::error::$1 did not succeed ($2)"; fail=1 ;;
             esac
           }
