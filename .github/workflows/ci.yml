@@ -156,11 +156,15 @@ jobs:
 
   # ── Shell integration, per platform and per shell ──────────────────────────
 
+  # RelayRunner fallback (CX-88): router `public-macos` is created Avrea-only
+  # until a live Blacksmith macOS job succeeds; do not rely on Blacksmith here.
+  # Pinned to the full commit SHA of relayrunner/actions (tag v1).
+
   relay-test-macos:
     name: relay test macos-arm-aarch64
     needs: [test-macos]
     if: ${{ !cancelled() && needs.test-macos.result == 'cancelled' }}
-    uses: relayrunner/actions/.github/workflows/relay.yml@v1
+    uses: relayrunner/actions/.github/workflows/relay.yml@7b67179434ccf65574f051237122c7b8b90fd4c7 # v1
     with:
       os: macos
       arch: arm64
@@ -315,7 +319,7 @@ jobs:
     name: relay shell macos-arm
     needs: [shell-integration-macos]
     if: ${{ !cancelled() && needs.shell-integration-macos.result == 'cancelled' }}
-    uses: relayrunner/actions/.github/workflows/relay.yml@v1
+    uses: relayrunner/actions/.github/workflows/relay.yml@7b67179434ccf65574f051237122c7b8b90fd4c7 # v1
     with:
       os: macos
       arch: arm64
@@ -653,7 +657,7 @@ jobs:
     name: relay nix aarch64-darwin
     needs: [nix-flake-macos]
     if: ${{ !cancelled() && needs.nix-flake-macos.result == 'cancelled' }}
-    uses: relayrunner/actions/.github/workflows/relay.yml@v1
+    uses: relayrunner/actions/.github/workflows/relay.yml@7b67179434ccf65574f051237122c7b8b90fd4c7 # v1
     with:
       os: macos
       arch: arm64
@@ -1142,7 +1146,7 @@ jobs:
     name: relay lifecycle aarch64-darwin
     needs: [lifecycle-macos, nix-flake-macos, nix-flake-macos-relay]
     if: ${{ !cancelled() && needs.lifecycle-macos.result == 'cancelled' }}
-    uses: relayrunner/actions/.github/workflows/relay.yml@v1
+    uses: relayrunner/actions/.github/workflows/relay.yml@7b67179434ccf65574f051237122c7b8b90fd4c7 # v1
     with:
       os: macos
       arch: arm64
