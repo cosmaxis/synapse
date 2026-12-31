@@ -67,7 +67,7 @@ jobs:
           - os: macos-15
             target: aarch64-apple-darwin
             runner: macOS
-            runs_on: 'macos-26'
+            runs_on: 'macos-15'
           - os: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
             runner: Linux
