@@ -73,7 +73,7 @@ jobs:
             os: macos-15
             runner: macOS
             arch: aarch64
-            runs_on: 'macos-26'
+            runs_on: 'macos-15'
           - name: linux-aarch64
             os: ubuntu-22.04-arm
             runner: Linux
@@ -128,7 +128,7 @@ jobs:
           - name: macos-arm
             os: macos-15
             runner: macOS
-            runs_on: 'macos-26'
+            runs_on: 'macos-15'
           - name: linux-aarch64
             os: ubuntu-22.04-arm
             runner: Linux
@@ -187,7 +187,7 @@ jobs:
           - os: macos-15
             nix_system: aarch64-darwin
             runner: macOS
-            runs_on: 'macos-26'
+            runs_on: 'macos-15'
           - os: ubuntu-22.04-arm
             nix_system: aarch64-linux
             runner: Linux
@@ -336,7 +336,7 @@ jobs:
           - os: macos-15
             nix_system: aarch64-darwin
             runner: macOS
-            runs_on: 'macos-26'
+            runs_on: 'macos-15'
           - os: ubuntu-22.04-arm
             nix_system: aarch64-linux
             runner: Linux
